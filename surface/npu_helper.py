@@ -90,7 +90,15 @@ class Whisper:
                 cur = self.prefix[n + 1]       # the language and task tokens are fed in, not guessed
                 continue
             lg = res[self.logits].reshape(-1)[:VOCAB].astype(np.float32)
-            nxt = int(np.argmax(lg))
+            pick = lg
+            if len(toks) >= 5:
+                # greedy decoding can loop and say the same stretch twice: never let a run of six tokens repeat
+                ctx = tuple(toks[-5:])
+                banned = [toks[i + 5] for i in range(len(toks) - 5) if tuple(toks[i:i + 5]) == ctx]
+                if banned:
+                    pick = lg.copy()
+                    pick[banned] = -1e9
+            nxt = int(np.argmax(pick))
             if nxt == self.eot:
                 break
             lp = float(lg[nxt] - (lg.max() + np.log(np.exp(lg - lg.max()).sum())))
