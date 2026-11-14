@@ -201,8 +201,11 @@ CloudChat(sys, user, maxOut) {
     try FileDelete(tmpOut)
     if RegExMatch(resp, '"error"\s*:\s*\{[^}]*?"message"\s*:\s*"((?:[^"\\]|\\.)*)"', &em)
         throw Error(JUnesc(em[1]))
-    if !RegExMatch(resp, '"content"\s*:\s*"((?:[^"\\]|\\.)*)"', &m)
-        throw Error("no answer from the model")
+    if !RegExMatch(resp, '"content"\s*:\s*"((?:[^"\\]|\\.)*)"', &m) {
+        ; say why in the log (never the text itself): how it ended and how much came back
+        fin := RegExMatch(resp, '"finish_reason"\s*:\s*"([A-Za-z_]+)"', &fm) ? fm[1] : "none"
+        throw Error("no answer from the model (ended: " fin ", " StrLen(resp) " characters back)")
+    }
     return JUnesc(m[1])
 }
 
@@ -467,6 +470,11 @@ AskPolish(text) {
         try
             return CloudChat(sys, text, maxOut)
         catch as e {
+            if InStr(e.Message, "no answer") {
+                ; a blank answer is usually a model that ran out of room; try once more with more room before the slow local model
+                PolishNote("the cloud engine gave no usable answer (" SubStr(e.Message, 1, 80) "), trying once more")
+                try return CloudChat(sys, text, Min(8192, maxOut * 3 + 1024))
+            }
             PolishNote("the cloud engine failed (" SubStr(e.Message, 1, 80) "), trying the local model")
             Msg("The cloud engine failed (" SubStr(e.Message, 1, 120) "). Using the local model instead.", 3500)
         }
