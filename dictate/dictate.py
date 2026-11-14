@@ -1192,6 +1192,8 @@ class App:
         self.icon = None
         self.selected = False   # true just after the spoken "select all"
         self.hold_until = 0.0   # nothing is typed or deleted before this time (a polish is pasting)
+        self.session_lock = threading.RLock()
+        self.sessions = []               # (stream, flag) of every listening session that is running
         self.last_active = time.time()   # when something was last typed or a command was understood (not just noise)
         self.beeps = self.s.get("beeps", "yes") == "yes"
         self.stop_flag = threading.Event()
@@ -1251,6 +1253,10 @@ class App:
         return None
 
     def start(self):
+        with self.session_lock:   # a tap and the hotkey at nearly the same moment must not start two sessions
+            self._start()
+
+    def _start(self):
         if self.listening:
             return
         if not self.engine.ready():
@@ -1273,6 +1279,7 @@ class App:
             self.stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK,
                                          device=self.pick_device(), callback=cb)
             self.stream.start()
+            self.sessions.append((self.stream, flag))
             try:
                 self.mic_name = sd.query_devices(self.stream.device)["name"]
             except Exception:
@@ -1292,18 +1299,25 @@ class App:
         log("listening started")
 
     def stop(self, why="stopped"):
-        if not self.listening:
-            return
-        self.listening = False
-        self.stop_flag.set()
-        try:
-            self.stream.stop()
-            self.stream.close()
-        except Exception:
-            pass
-        self.set_state("off")
-        beep("off", self.beeps)
-        log("listening " + why)
+        with self.session_lock:
+            if not self.listening and not self.sessions:
+                return
+            self.listening = False
+            # stop every session that was ever started, so none can be left running and typing a second copy
+            for stream, flag in self.sessions:
+                flag.set()
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+            if len(self.sessions) > 1:
+                log("stopped %d listening sessions (there should only be one)" % len(self.sessions))
+            self.sessions = []
+            self.stop_flag.set()
+            self.set_state("off")
+            beep("off", self.beeps)
+            log("listening " + why)
 
     def toggle(self):
         if self.listening:
