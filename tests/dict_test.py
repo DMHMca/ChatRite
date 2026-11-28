@@ -101,6 +101,19 @@ for said in ('Delete it all.', 'delete all the text', 'Deleted all', 'delete the
     check('%r deletes everything' % said, d.parse_command(said) == ('delete_all', 0), d.parse_command(said))
 check('delete lost word (misheard last) still deletes one word', d.parse_command('Delete lost word.') == ('delete_words', 1), d.parse_command('Delete lost word.'))
 check('delete lost three words', d.parse_command('delete lost three words') == ('delete_words', 3))
+# --- spoken full stop and question mark, including the ways they are misheard
+def spoke(t):
+    return d.Output().prepare(t)
+for said in ('we went home full stop', 'we went home full stops', 'we went home. Full stuff.', 'we went home full stock',
+             'we went home full-stop', 'we went home fullstop', 'we went home, full step.', 'we went home Full stup'):
+    check('%r gives a full stop' % said, spoke(said) == 'we went home.', spoke(said))
+for said in ('is it ready question mark', 'is it ready question marks', 'is it ready question mart', 'is it ready question mock.',
+             'is it ready question-mark', 'is it ready? Question mark?', 'is it ready questionmark', 'is it ready question marc'):
+    check('%r gives a question mark' % said, spoke(said) == 'is it ready?', spoke(said))
+check('full stack is left alone', spoke('he is a full stack developer') == 'he is a full stack developer', spoke('he is a full stack developer'))
+check('full steam is left alone', spoke('we sailed at full steam ahead') == 'we sailed at full steam ahead', spoke('we sailed at full steam ahead'))
+check('a question about the marks is left alone', spoke('the question was about the marks') == 'the question was about the marks', spoke('the question was about the marks'))
+check('full stop then more words', spoke('we went home full stop then we ate') == 'we went home. Then we ate', spoke('we went home full stop then we ate'))
 # --- personal dictionary (made-up words only)
 txt = ('zorbo,Zorbax\nzorbo two,Zorbax Two\nzorbax,Zorbax\nholla,Hola\nright,right\ncaps,<capitalize>\n'
        'comma word,","\ncolon,:\ndash,-\ndot zed,.zed\nsn,"a snippet, with a comma"\nsink,"sync\n"\nmiss spelt.,Misspelt\n')

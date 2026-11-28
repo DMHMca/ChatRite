@@ -354,7 +354,13 @@ def parse_command(text):
 
 NOISES = set("ahem hmm hm mm mmm mhm um uh er erm ah huh cough coughs coughing sniff sniffs sigh sighs laughs laughter music applause".split())
 KEEP_CAPITAL = set("monday tuesday wednesday thursday friday saturday sunday january february march april may june july august september october november december".split())
-SPOKEN = [(r"full stop", "."), (r"comma", ","), (r"semi[\s-]?colon", ";"), (r"colon", ":"), (r"question mark", "?"), (r"exclamation (?:mark|point)", "!")]
+# "full stop" is often heard as "full stuff", "full stock", "full step", "fullstop"...: "full" and then any short word that
+# starts with "st" counts (but not real words that follow "full", such as stack or steam). "question mark" is often
+# heard as "question mart", "question mock", "question marc"...
+SPOKEN = [(r"full[\s,.-]*(?!(?:stack|staff|stage|stand|start|stars?|state|stats?|stay|steam|steel|still|story)\b)st[a-z]{1,4}", "."),
+          (r"comma", ","), (r"semi[\s-]?colon", ";"), (r"colon", ":"),
+          (r"question[\s,.-]*(?:marks?|marc|mart|mock|mak|mac|mach|march|mar)", "?"),
+          (r"exclamation[\s,.-]*(?:marks?|point|marc|mart|mock|mach)", "!")]
 
 
 OLLAMA = "http://127.0.0.1:11434"
@@ -523,7 +529,7 @@ class Output:
         if not self.auto_stops:
             text = re.sub(r"[\s.,;:?]+$", "", text)
         for words, mark in SPOKEN:
-            text = re.sub(r"[\s,.]*\b" + words + r"\b[.,]?", mark, text, flags=re.I)
+            text = re.sub(r"[\s,.?!]*\b" + words + r"\b[.,?!]?", mark, text, flags=re.I)
         # "period" is a common word, so it only counts as punctuation when it ends the phrase
         text = re.sub(r"[\s,.]*\bperiod\s*[.,]?$", ".", text, flags=re.I)
         text = re.sub(r"([.,?!;:])(?=[A-Za-z])", r"\1 ", text)
