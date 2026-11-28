@@ -52,6 +52,7 @@ DEFAULTS = {
     "floating_button": "no",   # yes = a round on-screen button that starts and stops listening (for tablet mode)
     "button_size": "96",       # size of that button in pixels
     "typing": "auto",          # auto = key presses, but paste into the remote windows named below; keys = always key presses; paste = always paste
+    "remote_typing": "scan",   # in the remote windows named below: scan = real key presses (default), paste = through the clipboard
     "paste_windows": "chrome remote desktop,remote desktop connection,anydesk,teamviewer,vnc viewer,parsec",   # window titles (or part of a title, such as a host name) that need pasting
     "paste_keys": "ctrl+v",    # the paste keys the remote machine understands (a Mac may need another combination)
     "paste_before_ms": "350",  # wait after filling the clipboard, so a remote tool can carry it across
@@ -881,6 +882,41 @@ def paste_text(s, keys=(0x11, 0x56), before=0.35, after=0.45):
     return False                 # it held something other than text (a picture, files): that is now replaced
 
 
+def type_scan(s):
+    """Type text as real key presses (a key code and a scan code for each letter, with Shift where needed), the way
+    a keyboard does. A remote window (Chrome Remote Desktop) forwards these, where it ignores Unicode key presses.
+    Works for what the keyboard layout can type; anything else (accents on a layout without them) is typed the
+    ordinary Unicode way, which a remote window may ignore."""
+    ctypes, INPUT, KEYBDINPUT = _win()
+    u = ctypes.windll.user32
+    u.VkKeyScanW.argtypes = [ctypes.c_wchar]
+    u.VkKeyScanW.restype = ctypes.c_short
+    u.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    u.MapVirtualKeyW.restype = ctypes.c_uint
+    s = s.replace("\r", " ").replace("\n", " ")
+    shift_sc = u.MapVirtualKeyW(0x10, 0)
+    for ch in s:
+        r = u.VkKeyScanW(ch)
+        vk, state = r & 0xFF, (r >> 8) & 0xFF
+        if r == -1 or state & ~1:                  # not on this layout, or needs Ctrl/Alt (AltGr): not a plain key
+            type_text(ch)
+            continue
+        seq = []
+        if state & 1:
+            seq.append((0x10, shift_sc, 0))
+        sc = u.MapVirtualKeyW(vk, 0)
+        seq.append((vk, sc, 0))
+        seq.append((vk, sc, 0x0002))
+        if state & 1:
+            seq.append((0x10, shift_sc, 0x0002))
+        arr = (INPUT * len(seq))()
+        for i, (v, c, fl) in enumerate(seq):
+            arr[i].type = 1
+            arr[i].u.ki = KEYBDINPUT(v, c, fl, 0, 0)
+        u.SendInput(len(arr), arr, ctypes.sizeof(INPUT))
+        time.sleep(0.004)
+
+
 def type_text(s):
     """Type text into the focused window as if from the keyboard (Unicode, so accents and symbols work)."""
     import struct
@@ -1681,12 +1717,27 @@ class App:
 
     def type_out(self, s):
         mode = self.typing_mode()
-        paste = mode == "paste"
+        remote = mode in ("paste", "scan")
         if mode == "auto":
             try:
-                paste = wants_paste(foreground_title(), self.s.get("paste_windows", ""))
+                remote = wants_paste(foreground_title(), self.s.get("paste_windows", ""))
             except Exception:
-                paste = False
+                remote = False
+        # in a remote window: real key presses (default) or pasting; "paste" and "scan" force one of them everywhere
+        how = mode if mode in ("paste", "scan") else self.s.get("remote_typing", "scan").strip().lower()
+        paste = remote and how == "paste"
+        kind = "pasting" if paste else ("real key presses" if remote else "Unicode key presses")
+        if kind != getattr(self, "last_kind", None):   # say so in the log each time it changes (never the text or the window title)
+            self.last_kind = kind
+            log("typing by %s (mode %s)" % (kind, mode))
+        if remote and not paste:
+            try:
+                type_scan(s)
+                return
+            except Exception as e:
+                log("real key typing failed (%r), typing the ordinary way instead" % (e,))
+                type_text(s)
+                return
         if paste:
             try:
                 kept = paste_text(s, parse_keys(self.s.get("paste_keys", "ctrl+v")),
@@ -1701,12 +1752,13 @@ class App:
         type_text(s)
 
     def cycle_typing(self):
-        order = ["auto", "paste", "keys"]
+        order = ["auto", "scan", "paste", "keys"]
         cur = self.typing_mode()
-        nxt = order[(order.index(cur) + 1) % 3] if cur in order else "auto"
+        nxt = order[(order.index(cur) + 1) % 4] if cur in order else "auto"
         self.typing_override = nxt
-        self.say({"auto": "Typing: automatic (pastes into remote windows).",
-                  "paste": "Typing: always by pasting.", "keys": "Typing: always key presses."}[nxt])
+        self.say({"auto": "Typing: automatic (real key presses in remote windows).",
+                  "scan": "Typing: always real key presses (for remote windows).",
+                  "paste": "Typing: always by pasting.", "keys": "Typing: always ordinary key presses."}[nxt])
 
     # --- updates
     def fetch(self, name):
