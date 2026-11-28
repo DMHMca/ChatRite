@@ -1090,8 +1090,19 @@ print(out[0].strip() if out else "", end="")
 def ask_groq_key():
     """Show a small password box; the key goes straight into Windows Credential Manager."""
     try:
-        out = subprocess.run([sys.executable, "-c", KEY_DIALOG], capture_output=True, text=True, timeout=600,
-                             creationflags=0x08000000).stdout.strip()
+        py = sys.executable
+        if py.lower().endswith("pythonw.exe") and os.path.isfile(py[:-5] + ".exe"):
+            py = py[:-5] + ".exe"   # the windowless Python has no output to send the key back through
+        env = dict(os.environ)
+        for var, sub, probe in (("TCL_LIBRARY", "tcl8.6", "init.tcl"), ("TK_LIBRARY", "tk8.6", "tk.tcl")):
+            p = os.path.join(sys.base_prefix, "tcl", sub)
+            if not env.get(var) and os.path.exists(os.path.join(p, probe)):
+                env[var] = p
+        res = subprocess.run([py, "-c", KEY_DIALOG], capture_output=True, text=True, timeout=600, env=env,
+                             creationflags=0x08000000)
+        out = res.stdout.strip()
+        if not out and res.stderr.strip():
+            log("key dialog problem: " + res.stderr.strip().splitlines()[-1][:150])
         if out:
             set_groq_key(out)
             log("a Groq key was saved")
