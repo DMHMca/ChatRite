@@ -115,6 +115,12 @@ for said in ('I will delete the last of the boxes tomorrow', 'please delete the 
              'we should paste the results into the report later', 'press the button to enter', 'I went past that', 'he said delete',
              'delete it', 'enter the building'):
     check('ordinary speech %r is not a command' % said, d.parse_command(said) is None, d.parse_command(said))
+# --- typing by pasting into remote windows
+check('paste keys parsed', d.parse_keys('ctrl+v') == [0x11, 0x56] and d.parse_keys('Ctrl + Shift + V') == [0x11, 0x10, 0x56] and d.parse_keys('win+v') == [0x5B, 0x56])
+check('bad paste keys fall back to ctrl+v', d.parse_keys('banana') == [0x11, 0x56] and d.parse_keys('') == [0x11, 0x56])
+pw = 'chrome remote desktop, remote desktop connection,mac mini'
+check('a remote window is recognised', d.wants_paste('Mac mini - Chrome Remote Desktop', pw) and d.wants_paste('server - Remote Desktop Connection', pw) and d.wants_paste('MAC MINI', pw))
+check('an ordinary window is not', not d.wants_paste('Untitled - Notepad', pw) and not d.wants_paste('', pw) and not d.wants_paste('anything', ''))
 # --- spoken full stop and question mark, including the ways they are misheard
 def spoke(t):
     return d.Output().prepare(t)

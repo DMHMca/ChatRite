@@ -51,7 +51,12 @@ DEFAULTS = {
     "boost_quiet": "no",       # yes = raise quiet speech to a good level before recognising it
     "floating_button": "no",   # yes = a round on-screen button that starts and stops listening (for tablet mode)
     "button_size": "96",       # size of that button in pixels
-    "engine": "default",       # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder)
+    "typing": "auto",          # auto = key presses, but paste into the remote windows named below; keys = always key presses; paste = always paste
+    "paste_windows": "chrome remote desktop,remote desktop connection,anydesk,teamviewer,vnc viewer,parsec",   # window titles (or part of a title, such as a host name) that need pasting
+    "paste_keys": "ctrl+v",    # the paste keys the remote machine understands (a Mac may need another combination)
+    "paste_before_ms": "350",  # wait after filling the clipboard, so a remote tool can carry it across
+    "paste_after_ms": "450",   # wait after pasting, before the clipboard is put back as it was
+    "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder)
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
     "npu_folder": "",        # the folder holding the NPU helper's own Python, the helper and its model (see surface/)
     "shared_dictionary": "",   # full path of dictionary.csv in a synced folder (Google Drive); empty = look for a ChatRite folder in My Drive
@@ -725,6 +730,153 @@ def _win():
         _fields_ = [("type", wintypes.DWORD), ("u", _U)]
 
     return ctypes, INPUT, KEYBDINPUT
+
+
+# --- typing by pasting, for remote windows (Chrome Remote Desktop and similar do not pass on Unicode key presses,
+# but they do carry the clipboard across)
+VK_NAMES = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "cmd": 0x5B}
+
+
+def parse_keys(spec, default=(0x11, 0x56)):
+    """'ctrl+v' -> [0x11, 0x56]; letters and digits and the names ctrl, shift, alt, win."""
+    out = []
+    for part in (spec or "").lower().replace(" ", "").split("+"):
+        if part in VK_NAMES:
+            out.append(VK_NAMES[part])
+        elif len(part) == 1 and part.isalnum():
+            out.append(ord(part.upper()))
+        else:
+            return list(default)
+    return out or list(default)
+
+
+def wants_paste(title, patterns):
+    """True when the window title mentions one of the comma-separated words in patterns."""
+    t = (title or "").lower()
+    return any(p.strip().lower() and p.strip().lower() in t for p in (patterns or "").split(","))
+
+
+def foreground_title():
+    import ctypes
+    u = ctypes.windll.user32
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    u.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    h = u.GetForegroundWindow()
+    if not h:
+        return ""
+    n = u.GetWindowTextLengthW(h)
+    buf = ctypes.create_unicode_buffer(n + 1)
+    u.GetWindowTextW(h, buf, n + 1)
+    return buf.value
+
+
+def _clip_api():
+    import ctypes
+    from ctypes import wintypes
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    u.OpenClipboard.argtypes = [wintypes.HWND]
+    u.OpenClipboard.restype = wintypes.BOOL
+    u.CloseClipboard.restype = wintypes.BOOL
+    u.EmptyClipboard.restype = wintypes.BOOL
+    u.EnumClipboardFormats.argtypes = [wintypes.UINT]
+    u.EnumClipboardFormats.restype = wintypes.UINT
+    u.GetClipboardData.argtypes = [wintypes.UINT]
+    u.GetClipboardData.restype = ctypes.c_void_p
+    u.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    u.SetClipboardData.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = [ctypes.c_void_p]
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    return ctypes, u, k
+
+
+def _clip_open():
+    ctypes, u, k = _clip_api()
+    for _ in range(25):
+        if u.OpenClipboard(None):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def clip_read():
+    """(formats, text): which formats the clipboard holds, and its text if it has any."""
+    ctypes, u, k = _clip_api()
+    if not _clip_open():
+        return None, None
+    try:
+        fmts, f = [], 0
+        while True:
+            f = u.EnumClipboardFormats(f)
+            if not f:
+                break
+            fmts.append(f)
+        text = None
+        if 13 in fmts:
+            h = u.GetClipboardData(13)
+            if h:
+                p = k.GlobalLock(h)
+                if p:
+                    text = ctypes.wstring_at(p)
+                    k.GlobalUnlock(h)
+        return fmts, text
+    finally:
+        u.CloseClipboard()
+
+
+def clip_write(text):
+    """Replace the clipboard with this text (or empty it when text is None)."""
+    ctypes, u, k = _clip_api()
+    if not _clip_open():
+        return False
+    try:
+        u.EmptyClipboard()
+        if text is None:
+            return True
+        data = (text + "\0").encode("utf-16-le")
+        h = k.GlobalAlloc(0x0002, len(data))
+        p = k.GlobalLock(h)
+        ctypes.memmove(p, data, len(data))
+        k.GlobalUnlock(h)
+        return bool(u.SetClipboardData(13, h))
+    finally:
+        u.CloseClipboard()
+
+
+def clip_has_picture_or_files(fmts):
+    """True when the clipboard holds a picture, files or similar that cannot be put back from text alone.
+    Hidden extra formats that browsers add next to copied text (web data, HTML) do not count."""
+    ctypes, u, k = _clip_api()
+    for f in fmts or []:
+        if f in (2, 3, 8, 9, 14, 15, 17):          # bitmap, picture, DIB, palette, enhanced metafile, files, DIBV5
+            return True
+        if f >= 0xC000:                            # a format an application registered: look at its name
+            buf = ctypes.create_unicode_buffer(128)
+            u.GetClipboardFormatNameW(f, buf, 128)
+            n = buf.value.lower()
+            if any(w in n for w in ("png", "jpeg", "jpg", "gif", "bitmap", "image", "filegroup", "filecontents", "hdrop", "shell idlist")):
+                return True
+    return False
+
+
+def paste_text(s, keys=(0x11, 0x56), before=0.35, after=0.45):
+    """Put the text on the clipboard, press the paste keys, and put back what the clipboard held before (if it was
+    plain text), so cutting and pasting between machines is not spoilt. The pauses give a remote tool time to carry
+    the clipboard across."""
+    fmts, old = clip_read()
+    only_text = fmts is not None and not clip_has_picture_or_files(fmts)
+    if not clip_write(s):
+        raise RuntimeError("the clipboard was busy")
+    time.sleep(before)
+    press_keys(list(keys))
+    time.sleep(after)
+    if only_text:
+        clip_write(old)          # old is None when it was empty
+        return True
+    return False                 # it held something other than text (a picture, files): that is now replaced
 
 
 def type_text(s):
@@ -1508,7 +1660,7 @@ class App:
             else:
                 typed = self.out.prepare(text)
                 if typed:
-                    type_text(typed)
+                    self.type_out(typed)
                     self.out.remember(typed)
                     self.last_active = time.time()
             log("phrase %.1fs of speech, %.2fs to recognise, %d characters" % (len(audio) / RATE, secs, len(text)))
@@ -1517,6 +1669,39 @@ class App:
         finally:
             if self.listening:
                 self.set_state("listening")
+
+    # --- typing: by key presses, or by pasting for remote windows
+    def typing_mode(self):
+        return getattr(self, "typing_override", None) or self.s.get("typing", "auto").strip().lower()
+
+    def type_out(self, s):
+        mode = self.typing_mode()
+        paste = mode == "paste"
+        if mode == "auto":
+            try:
+                paste = wants_paste(foreground_title(), self.s.get("paste_windows", ""))
+            except Exception:
+                paste = False
+        if paste:
+            try:
+                kept = paste_text(s, parse_keys(self.s.get("paste_keys", "ctrl+v")),
+                                  float(self.s.get("paste_before_ms", "350")) / 1000.0,
+                                  float(self.s.get("paste_after_ms", "450")) / 1000.0)
+                if not kept and not getattr(self, "warned_clip", False):
+                    self.warned_clip = True
+                    log("typed by pasting; the clipboard held something other than text, which is now replaced")
+                return
+            except Exception as e:
+                log("paste typing failed (%r), typing the keys instead" % (e,))
+        type_text(s)
+
+    def cycle_typing(self):
+        order = ["auto", "paste", "keys"]
+        cur = self.typing_mode()
+        nxt = order[(order.index(cur) + 1) % 3] if cur in order else "auto"
+        self.typing_override = nxt
+        self.say({"auto": "Typing: automatic (pastes into remote windows).",
+                  "paste": "Typing: always by pasting.", "keys": "Typing: always key presses."}[nxt])
 
     # --- updates
     def fetch(self, name):
@@ -1670,6 +1855,7 @@ class App:
             pystray.MenuItem("Start or stop listening (%s)" % self.s.get("hotkey"), lambda i, it: self.toggle(), default=True),
             pystray.MenuItem("Show or hide the floating button", lambda i, it: self.toggle_button()),
             pystray.MenuItem("Bring the floating button back to the corner", lambda i, it: self.home_button()),
+            pystray.MenuItem(lambda item: "Typing: %s (click to change)" % self.typing_mode(), lambda i, it: self.cycle_typing()),
             pystray.MenuItem("Edit my words and names",lambda i, it: os.startfile(VOCAB) if os.path.exists(VOCAB) else None),
             pystray.MenuItem("Edit my dictionary (shared)", lambda i, it: self.edit_dictionary()),
             pystray.MenuItem("Settings file", lambda i, it: os.startfile(INI)),
