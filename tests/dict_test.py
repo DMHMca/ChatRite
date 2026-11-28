@@ -131,6 +131,11 @@ for said in ('we went home full stop', 'we went home full stops', 'we went home.
 for said in ('is it ready question mark', 'is it ready question marks', 'is it ready question mart', 'is it ready question mock.',
              'is it ready question-mark', 'is it ready? Question mark?', 'is it ready questionmark', 'is it ready question marc'):
     check('%r gives a question mark' % said, spoke(said) == 'is it ready?', spoke(said))
+for said in ('is it ready costume mark', 'is it ready costume marks.', 'is it ready christian mark', 'is it ready cushion mark', 'is it ready quest mark'):
+    check('%r gives a question mark' % said, spoke(said) == 'is it ready?', spoke(said))
+for said in ('we went home fool stop', 'we went home fall stop', 'we went home foul stop'):
+    check('%r gives a full stop' % said, spoke(said) == 'we went home.', spoke(said))
+check('a trade mark is left alone', spoke('they registered the trade mark') == 'they registered the trade mark', spoke('they registered the trade mark'))
 check('full stack is left alone', spoke('he is a full stack developer') == 'he is a full stack developer', spoke('he is a full stack developer'))
 check('full steam is left alone', spoke('we sailed at full steam ahead') == 'we sailed at full steam ahead', spoke('we sailed at full steam ahead'))
 check('a question about the marks is left alone', spoke('the question was about the marks') == 'the question was about the marks', spoke('the question was about the marks'))

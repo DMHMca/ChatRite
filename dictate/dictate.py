@@ -415,9 +415,10 @@ KEEP_CAPITAL = set("monday tuesday wednesday thursday friday saturday sunday jan
 # "full stop" is often heard as "full stuff", "full stock", "full step", "fullstop"...: "full" and then any short word that
 # starts with "st" counts (but not real words that follow "full", such as stack or steam). "question mark" is often
 # heard as "question mart", "question mock", "question marc"...
-SPOKEN = [(r"full[\s,.-]*(?!(?:stack|staff|stage|stand|start|stars?|state|stats?|stay|steam|steel|still|story)\b)st[a-z]{1,4}", "."),
+SPOKEN = [(r"(?:full|fool|ful|foul|fall)[\s,.-]*(?!(?:stack|staff|stage|stand|start|stars?|state|stats?|stay|steam|steel|still|story)\b)st[a-z]{1,4}", "."),
           (r"comma", ","), (r"semi[\s-]?colon", ";"), (r"colon", ":"),
-          (r"question[\s,.-]*(?:marks?|marc|mart|mock|mak|mac|mach|march|mar)", "?"),
+          # the first word is misheard too: costume, christian, cushion, quest, kwestion...
+          (r"(?:questions?|questioned|questing|quest|kwestion|costumes?|christian|cushion|cushing)[\s,.-]*(?:marks?|marc|mart|mock|mak|mac|mach|march|mar)", "?"),
           (r"exclamation[\s,.-]*(?:marks?|point|marc|mart|mock|mach)", "!")]
 
 
