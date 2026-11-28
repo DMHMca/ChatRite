@@ -117,6 +117,7 @@ for said in ('I will delete the last of the boxes tomorrow', 'please delete the 
     check('ordinary speech %r is not a command' % said, d.parse_command(said) is None, d.parse_command(said))
 # --- typing by pasting into remote windows
 check('paste keys parsed', d.parse_keys('ctrl+v') == [0x11, 0x56] and d.parse_keys('Ctrl + Shift + V') == [0x11, 0x10, 0x56] and d.parse_keys('win+v') == [0x5B, 0x56])
+check('right-hand keys are named', d.parse_keys('rctrl+v') == [0x11D, 0x56] and d.parse_keys('Right Alt + v') == [0x138, 0x56])
 check('bad paste keys fall back to ctrl+v', d.parse_keys('banana') == [0x11, 0x56] and d.parse_keys('') == [0x11, 0x56])
 pw = 'chrome remote desktop, remote desktop connection,mac mini'
 check('a remote window is recognised', d.wants_paste('Mac mini - Chrome Remote Desktop', pw) and d.wants_paste('server - Remote Desktop Connection', pw) and d.wants_paste('MAC MINI', pw))

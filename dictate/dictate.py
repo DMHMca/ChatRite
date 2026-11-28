@@ -734,7 +734,8 @@ def _win():
 
 # --- typing by pasting, for remote windows (Chrome Remote Desktop and similar do not pass on Unicode key presses,
 # but they do carry the clipboard across)
-VK_NAMES = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "cmd": 0x5B}
+VK_NAMES = {"ctrl": 0x11, "control": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "cmd": 0x5B,
+            "rctrl": 0x11D, "rightctrl": 0x11D, "ralt": 0x138, "rightalt": 0x138}   # 0x1xx = the right-hand key, sent by scan code
 
 
 def parse_keys(spec, default=(0x11, 0x56)):
@@ -944,7 +945,10 @@ def press_keys(vks):
     arr = (INPUT * len(seq))()
     for i, (vk, fl) in enumerate(seq):
         arr[i].type = 1
-        arr[i].u.ki = KEYBDINPUT(vk, 0, fl, 0, 0)
+        if vk >= 0x100:   # a right-hand key (Right Ctrl, Right Alt): sent as an extended scan code, as a real keyboard would
+            arr[i].u.ki = KEYBDINPUT(0, vk & 0xFF, fl | 0x0008 | 0x0001, 0, 0)
+        else:
+            arr[i].u.ki = KEYBDINPUT(vk, 0, fl, 0, 0)
     ctypes.windll.user32.SendInput(len(arr), arr, ctypes.sizeof(INPUT))
     time.sleep(0.05)
 
