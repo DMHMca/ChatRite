@@ -18,6 +18,7 @@ import shutil
 import configparser
 import subprocess
 import urllib.request
+import urllib.error
 from collections import deque
 
 APP = "ChatRite"
@@ -57,7 +58,8 @@ DEFAULTS = {
     "paste_keys": "ctrl+v",    # the paste keys the remote machine understands (a Mac may need another combination)
     "paste_before_ms": "350",  # wait after filling the clipboard, so a remote tool can carry it across
     "paste_after_ms": "450",   # wait after pasting, before the clipboard is put back as it was
-    "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder)
+    "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq (sends each phrase's audio over the internet; needs a key)
+    "cloud_model": "whisper-large-v3-turbo",
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
     "npu_folder": "",        # the folder holding the NPU helper's own Python, the helper and its model (see surface/)
     "shared_dictionary": "",   # full path of dictionary.csv in a synced folder (Google Drive); empty = look for a ChatRite folder in My Drive
@@ -1020,6 +1022,83 @@ def already_running():
         return False
 
 
+# ---------------------------------------------------------------- the Groq key (kept in Windows Credential Manager, never in a file)
+GROQ_TARGET = "ChatRite Groq"
+
+
+def get_groq_key():
+    import ctypes
+    from ctypes import wintypes
+
+    class CRED(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                    ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME), ("BlobSize", wintypes.DWORD),
+                    ("Blob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD), ("AttrCount", wintypes.DWORD),
+                    ("Attrs", ctypes.c_void_p), ("Alias", wintypes.LPWSTR), ("User", wintypes.LPWSTR)]
+    try:
+        p = ctypes.POINTER(CRED)()
+        if not ctypes.windll.advapi32.CredReadW(GROQ_TARGET, 1, 0, ctypes.byref(p)):
+            return ""
+        c = p.contents
+        key = bytes(c.Blob[:c.BlobSize]).decode("utf-16-le")
+        ctypes.windll.advapi32.CredFree(p)
+        return key.strip()
+    except Exception:
+        return ""
+
+
+def set_groq_key(key):
+    import ctypes
+    from ctypes import wintypes
+
+    class CRED(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
+                    ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME), ("BlobSize", wintypes.DWORD),
+                    ("Blob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wintypes.DWORD), ("AttrCount", wintypes.DWORD),
+                    ("Attrs", ctypes.c_void_p), ("Alias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+    blob = key.encode("utf-16-le")
+    arr = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    c = CRED()
+    c.Type = 1
+    c.TargetName = GROQ_TARGET
+    c.BlobSize = len(blob)
+    c.Blob = ctypes.cast(arr, ctypes.POINTER(ctypes.c_ubyte))
+    c.Persist = 2
+    c.UserName = None
+    return bool(ctypes.windll.advapi32.CredWriteW(ctypes.byref(c), 0))
+
+
+KEY_DIALOG = r'''
+import tkinter as tk
+r = tk.Tk()
+r.title("ChatRite Dictate: cloud speech")
+r.attributes("-topmost", True)
+tk.Label(r, justify="left", wraplength=420, text="Paste your Groq key (it starts with gsk_). You can make one at console.groq.com/keys.\n\nIt is kept in Windows' own protected storage on this PC, not in any file. While the cloud engine is on, the sound of each phrase you dictate is sent to Groq.").pack(padx=14, pady=10)
+e = tk.Entry(r, show="*", width=50)
+e.pack(padx=14)
+e.focus_set()
+out = []
+def ok(*_):
+    out.append(e.get()); r.destroy()
+e.bind("<Return>", ok)
+tk.Button(r, text="Save", command=ok).pack(pady=10)
+r.mainloop()
+print(out[0].strip() if out else "", end="")
+'''
+
+
+def ask_groq_key():
+    """Show a small password box; the key goes straight into Windows Credential Manager."""
+    try:
+        out = subprocess.run([sys.executable, "-c", KEY_DIALOG], capture_output=True, text=True, timeout=600,
+                             creationflags=0x08000000).stdout.strip()
+        if out:
+            set_groq_key(out)
+            log("a Groq key was saved")
+    except Exception as e:
+        log("key dialog failed: %r" % (e,))
+
+
 # ---------------------------------------------------------------- the speech engine
 class Engine:
     def __init__(self, settings):
@@ -1086,11 +1165,64 @@ class Engine:
             raise RuntimeError(ans["error"])
         return ans["text"].strip(), float(ans.get("logprob", 0.0))
 
+    # --- the cloud engine (Groq): each phrase's audio is sent over the internet and the words come back
+    def cloud_text(self, audio, previous):
+        import wave
+        import uuid
+        import numpy as np
+        key = get_groq_key()
+        if not key:
+            raise RuntimeError("no Groq key")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(RATE)
+            w.writeframes((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+        boundary = uuid.uuid4().hex
+        fields = {"model": self.s.get("cloud_model", "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo",
+                  "language": "en", "temperature": "0", "response_format": "verbose_json",
+                  "prompt": build_prompt(self.names, previous)[-800:]}
+        body = b""
+        for k, v in fields.items():
+            body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (boundary, k, v)).encode("utf-8")
+        body += ('--%s\r\nContent-Disposition: form-data; name="file"; filename="phrase.wav"\r\nContent-Type: audio/wav\r\n\r\n'
+                 % boundary).encode("utf-8") + buf.getvalue() + ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body, headers={
+            "Authorization": "Bearer " + key, "Content-Type": "multipart/form-data; boundary=" + boundary,
+            "User-Agent": "ChatRite-Dictate"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                ans = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("Groq said HTTP %d" % e.code)
+        parts = []
+        for sg in ans.get("segments") or []:
+            if sg.get("no_speech_prob", 0) > 0.6 and sg.get("avg_logprob", 0) < -0.8:
+                continue
+            if sg.get("avg_logprob", 0) < -1.5 or sg.get("no_speech_prob", 0) > 0.85 or sg.get("compression_ratio", 0) > 2.4:
+                log("dropped a segment (cloud)")
+                continue
+            parts.append(sg.get("text", "").strip())
+        if not ans.get("segments"):
+            parts.append((ans.get("text") or "").strip())
+        return " ".join(p for p in parts if p)
+
     def ready(self):
-        return self.model is not None or getattr(self, "npu", None) is not None
+        return self.model is not None or getattr(self, "npu", None) is not None or getattr(self, "cloud", False)
 
     def load(self, say):
         self.npu = None
+        self.cloud = False
+        if self.s.get("engine", "default").strip().lower() == "cloud":
+            if not get_groq_key():
+                ask_groq_key()
+            if get_groq_key():
+                self.cloud = True
+                self.device = "cloud (Groq)"
+                log("model ready on the cloud engine")
+                return
+            say("No Groq key was entered, so using the processor instead.")
         if self.s.get("engine", "default").strip().lower() == "npu":
             if self.start_npu(say):
                 self.device = "NPU"
@@ -1131,6 +1263,12 @@ class Engine:
             peak = float(abs(audio).max()) if len(audio) else 0.0
             if 0.0 < peak < 0.3:
                 audio = (audio * (0.3 / peak)).astype("float32")
+        if getattr(self, "cloud", False):
+            try:
+                return self.cloud_text(audio, previous)
+            except Exception as e:
+                log("cloud engine failed: %s" % (e,))
+                return ""
         if getattr(self, "npu", None) is not None:
             try:
                 text, lp = self.npu_text(audio)
@@ -1915,6 +2053,7 @@ class App:
             pystray.MenuItem(lambda item: "Typing: %s (click to change)" % self.typing_mode(), lambda i, it: self.cycle_typing()),
             pystray.MenuItem("Edit my words and names",lambda i, it: os.startfile(VOCAB) if os.path.exists(VOCAB) else None),
             pystray.MenuItem("Edit my dictionary (shared)", lambda i, it: self.edit_dictionary()),
+            pystray.MenuItem("Cloud speech: enter or change my Groq key...", lambda i, it: threading.Thread(target=ask_groq_key, daemon=True).start()),
             pystray.MenuItem("Settings file", lambda i, it: os.startfile(INI)),
             pystray.MenuItem("Open the log folder", lambda i, it: os.startfile(DATA)),
             pystray.MenuItem("Check for updates now", lambda i, it: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()),
