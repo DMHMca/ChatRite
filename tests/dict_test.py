@@ -101,6 +101,20 @@ for said in ('Delete it all.', 'delete all the text', 'Deleted all', 'delete the
     check('%r deletes everything' % said, d.parse_command(said) == ('delete_all', 0), d.parse_command(said))
 check('delete lost word (misheard last) still deletes one word', d.parse_command('Delete lost word.') == ('delete_words', 1), d.parse_command('Delete lost word.'))
 check('delete lost three words', d.parse_command('delete lost three words') == ('delete_words', 3))
+# --- commands that are misheard (delete last N words, paste that, press enter)
+for said, want in (('Deleted lost free word.', ('delete_words', 3)), ('delete the last three words', ('delete_words', 3)),
+                   ('Delete last tree words', ('delete_words', 3)), ('delete lest three words', ('delete_words', 3)),
+                   ('delete last for words', ('delete_words', 4)), ('Delete, last, 2 words.', ('delete_words', 2)),
+                   ('deleting the past two worlds', ('delete_words', 2)), ('delete list word', ('delete_words', 1)),
+                   ('de lete last three words', ('delete_words', 3)), ('Delete last five word please', ('delete_words', 5)),
+                   ('remove the last ten words', ('delete_words', 10)), ('Pace that.', ('paste', 0)), ('Pasted it', ('paste', 0)),
+                   ('Taste that', ('paste', 0)), ('Press center.', ('enter', 0)), ('Pres inter', ('enter', 0)),
+                   ('dress enter', ('enter', 0)), ('Press, enter.', ('enter', 0))):
+    check('%r is understood as %r' % (said, want), d.parse_command(said) == want, d.parse_command(said))
+for said in ('I will delete the last of the boxes tomorrow', 'please delete the file called notes', 'the last three words were wrong',
+             'we should paste the results into the report later', 'press the button to enter', 'I went past that', 'he said delete',
+             'delete it', 'enter the building'):
+    check('ordinary speech %r is not a command' % said, d.parse_command(said) is None, d.parse_command(said))
 # --- spoken full stop and question mark, including the ways they are misheard
 def spoke(t):
     return d.Output().prepare(t)

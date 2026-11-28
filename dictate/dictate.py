@@ -331,6 +331,59 @@ def parse_delete(text):
     return None
 
 
+def _sim(a, b):
+    import difflib
+    return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+# how the small speech models write a number that is spoken in a command ("delete last free words")
+NUMBER_HEARD = dict(NUMBER_WORDS, to=2, too=2, tu=2, tree=3, free=3, thee=3, fore=4, won=1, ate=8, fife=5)
+NUMBER_HEARD["for"] = 4
+
+
+def fuzzy_command(text):
+    """Commands that are misheard because the words are an unusual combination: 'delete last three words' heard as
+    'deleted lost free word', 'paste that' as 'pace that', 'press enter' as 'pres center'. Only a short phrase made
+    up of nothing but the command's own words (or near-misses of them) counts, so ordinary dictation is not caught."""
+    toks = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", text.lower())).split()
+    if not toks or len(toks) > 7:
+        return None
+    if toks[-1] == "please":
+        toks = toks[:-1]
+    if not toks:
+        return None
+    # delete [the] [last] [number] word(s)
+    i = 0
+    if _sim(toks[0], "delete") >= 0.7 or toks[0] in ("erase", "remove"):
+        i = 1
+    elif len(toks) > 1 and _sim(toks[0] + toks[1], "delete") >= 0.8:   # "de lete", "the leet"
+        i = 2
+    if i:
+        rest = toks[i:]
+        if rest and rest[0] == "the":
+            rest = rest[1:]
+        if rest and (_sim(rest[0], "last") >= 0.75 or rest[0] in ("previous", "final", "past", "least")):
+            rest = rest[1:]
+        n = None
+        if rest and (rest[0].isdigit() or rest[0] in NUMBER_HEARD):
+            n = int(rest[0]) if rest[0].isdigit() else NUMBER_HEARD[rest[0]]
+            rest = rest[1:]
+        if len(rest) == 1 and _sim(rest[0], "words") >= 0.66:
+            n = 1 if n is None else n
+            return ("delete_words", n) if 1 <= n <= 50 else None
+        if not rest and n is not None and len(toks) - i >= 2:     # "delete last three" with the last word lost
+            return ("delete_words", n) if 1 <= n <= 50 else None
+    # paste that
+    if len(toks) == 2 and toks[1] in ("that", "it", "this", "please") and (
+            toks[0] in ("paste", "pasted", "past", "paced", "pace", "pays", "taste", "pasta", "based", "faced") or _sim(toks[0], "paste") >= 0.8):
+        return ("paste", 0)
+    # press enter
+    if len(toks) == 2 and (toks[0] in ("press", "pres", "dress", "prez", "bless", "pressed") or _sim(toks[0], "press") >= 0.8) and (
+            toks[1] in ("enter", "inter", "center", "centre", "enters", "ender", "anter", "return") or _sim(toks[1], "enter") >= 0.8):
+        return ("enter", 0)
+    return None
+
+
 def parse_command(text):
     dl = parse_delete(text)
     if dl:
@@ -349,7 +402,7 @@ def parse_command(text):
     if t in ("polish", "polish that", "polish it", "polish this", "polish the text", "chatrite polish", "chat right polish",
              "polished", "polish up", "polish it up", "i turn"):  # "i turn" is how the small model often hears "polish"
         return ("polish", 0)
-    return None
+    return fuzzy_command(text)
 
 
 NOISES = set("ahem hmm hm mm mmm mhm um uh er erm ah huh cough coughs coughing sniff sniffs sigh sighs laughs laughter music applause".split())
