@@ -317,8 +317,8 @@ NUMBER_WORDS["a"] = 1
 
 def parse_delete(text):
     """Spoken editing, worded like the Voice In extension so there is one set of commands to remember:
-    'delete word', 'delete last word', 'delete last 3 words', 'delete that' (the last phrase, or the selection),
-    'select all', 'undo', and 'delete everything'. Returns None for anything else."""
+    'delete word', 'delete last word', 'delete last 3 words', 'delete 3' (1 to 10), 'delete that' (the last phrase,
+    or the selection), 'select all', 'undo', and 'delete everything'. Returns None for anything else."""
     t = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", text.lower())).strip()
     if t in ("delete that", "erase that", "scratch that", "ignore that"):
         return ("delete_that", 0)
@@ -335,6 +335,12 @@ def parse_delete(text):
             return ("delete_words", 1)
         n = int(w) if w.isdigit() else NUMBER_WORDS.get(w)
         if n and 1 <= n <= 50:
+            return ("delete_words", n)
+    m = re.fullmatch(r"(?:delete|erase|remove) (\w+)", t)
+    if m:
+        w = m.group(1)
+        n = int(w) if w.isdigit() else (NUMBER_WORDS.get(w) if w != "a" else None)
+        if n and 1 <= n <= 10:
             return ("delete_words", n)
     return None
 
@@ -373,14 +379,19 @@ def fuzzy_command(text):
         if rest and (_sim(rest[0], "last") >= 0.75 or rest[0] in ("previous", "final", "past", "least")):
             rest = rest[1:]
         n = None
+        num_word = None
         if rest and (rest[0].isdigit() or rest[0] in NUMBER_HEARD):
-            n = int(rest[0]) if rest[0].isdigit() else NUMBER_HEARD[rest[0]]
+            num_word = rest[0]
+            n = int(num_word) if num_word.isdigit() else NUMBER_HEARD[num_word]
             rest = rest[1:]
         if len(rest) == 1 and _sim(rest[0], "words") >= 0.66:
             n = 1 if n is None else n
             return ("delete_words", n) if 1 <= n <= 50 else None
-        if not rest and n is not None and len(toks) - i >= 2:     # "delete last three" with the last word lost
-            return ("delete_words", n) if 1 <= n <= 50 else None
+        if not rest and n is not None:
+            if len(toks) - i >= 2:     # "delete last three" with the last word lost
+                return ("delete_words", n) if 1 <= n <= 50 else None
+            if num_word != "a" and 1 <= n <= 10:   # short form: "delete 3", "delete free", "deleted 4"
+                return ("delete_words", n)
     # paste that
     if len(toks) == 2 and toks[1] in ("that", "it", "this", "please") and (
             toks[0] in ("paste", "pasted", "past", "paced", "pace", "pays", "taste", "pasta", "based", "faced") or _sim(toks[0], "paste") >= 0.8):

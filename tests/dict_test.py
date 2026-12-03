@@ -113,8 +113,15 @@ for said, want in (('Deleted lost free word.', ('delete_words', 3)), ('delete th
     check('%r is understood as %r' % (said, want), d.parse_command(said) == want, d.parse_command(said))
 for said in ('I will delete the last of the boxes tomorrow', 'please delete the file called notes', 'the last three words were wrong',
              'we should paste the results into the report later', 'press the button to enter', 'I went past that', 'he said delete',
-             'delete it', 'enter the building'):
+             'delete it', 'enter the building', 'delete a', 'delete 0', 'delete 11', 'I will delete 3 files tomorrow'):
     check('ordinary speech %r is not a command' % said, d.parse_command(said) is None, d.parse_command(said))
+# --- short form: "delete N" (1 to 10)
+for said, want in (('Delete 1.', ('delete_words', 1)), ('delete 3', ('delete_words', 3)), ('delete 10', ('delete_words', 10)),
+                   ('delete one', ('delete_words', 1)), ('delete five', ('delete_words', 5)), ('delete ten', ('delete_words', 10)),
+                   ('erase 2', ('delete_words', 2)), ('remove four', ('delete_words', 4)), ('Deleted 3.', ('delete_words', 3)),
+                   ('delete free', ('delete_words', 3)), ('delete to', ('delete_words', 2)), ('delete for', ('delete_words', 4)),
+                   ('delete 5 please', ('delete_words', 5))):
+    check('short delete %r is understood as %r' % (said, want), d.parse_command(said) == want, d.parse_command(said))
 # --- typing by pasting into remote windows
 check('paste keys parsed', d.parse_keys('ctrl+v') == [0x11, 0x56] and d.parse_keys('Ctrl + Shift + V') == [0x11, 0x10, 0x56] and d.parse_keys('win+v') == [0x5B, 0x56])
 check('right-hand keys are named', d.parse_keys('rctrl+v') == [0x11D, 0x56] and d.parse_keys('Right Alt + v') == [0x138, 0x56])
