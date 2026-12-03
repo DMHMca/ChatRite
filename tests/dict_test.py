@@ -194,4 +194,32 @@ check('a word added on PC 2 reaches PC 1', d.read_dictionary(loc) == {'zorbo': '
 d.write_dictionary(loc, {'holla': 'Hola'}); d.sync_dictionary(loc, sh, b1); d.sync_dictionary(loc2, sh, b2)
 check('a deletion on PC 1 reaches PC 2', d.read_dictionary(loc2) == {'holla': 'Hola'}, d.read_dictionary(loc2))
 check('missing shared folder is reported, not fatal', d.sync_dictionary(loc, os.path.join(tmp, 'nodrive', 'dictionary.csv'), b1) == 'unavailable')
+# --- Voice In style commands: caps, caps on/off, delete line/sentence, backspace N, redo
+cmds = {'caps': '<capitalize>', 'caps on': '<case:upper>', 'caps off': '<case:default>', 'sentence case': '<case:sentence>', 'send message': '<enter>', 'zorbo': 'Zorbax'}
+ce = d.command_entries(cmds)
+check('command entries found, <enter> deliberately left out', ce == {'caps': ('caps', 0), 'caps on': ('case', 'upper'), 'caps off': ('case', 'default'), 'sentence case': ('case', 'sentence')}, ce)
+check('caps phrase is a command', d.parse_command('Caps.', ce) == ('caps', 0) and d.parse_command('caps on', ce) == ('case', 'upper'))
+check('send message is not Enter', d.parse_command('send message', ce) is None)
+check('commands only match the whole phrase', d.parse_command('the caps are on the table', ce) is None)
+check('delete line / redo', d.parse_command('delete line') == ('delete_line', 0) and d.parse_command('Redo that.') == ('redo', 0))
+check('delete sentence', d.parse_command('Delete sentence.') == ('delete_sentence', 0) and d.parse_command('delete the last sentence') == ('delete_sentence', 0))
+check('backspace with a number of characters', d.parse_command('backspace') == ('backspace', 1) and d.parse_command('Backspace 5.') == ('backspace', 5)
+      and d.parse_command('backspace twenty characters') == ('backspace', 20) and d.parse_command('back space 40') == ('backspace', 40) and d.parse_command('backspace 500') is None)
+oc = d.Output([]); oc.set_dictionary(cmds, [])
+oc.last = 'we met'; oc.cap_next = True
+check('caps capitalises the next word', oc.prepare('london today') == ' London today')
+check('caps only lasts one phrase', oc.prepare('and paris') == ' and paris')
+oc.last = 'we met'
+check('caps in front of words in one phrase', oc.prepare('Caps london today') == ' London today')
+oc.case_mode = 'upper'
+check('caps on gives capitals', oc.prepare('hello there') == ' HELLO THERE')
+oc.case_mode = 'default'
+check('caps off gives normal text', oc.prepare('hello there') == ' hello there')
+os_ = d.Output([]); os_.remember(' First one.'); os_.remember(' Second one.')
+n_ = os_.pop_sentence()
+check('delete sentence removes only the last sentence', n_ == len(' Second one.') and os_.tail == ' First one.', (n_, os_.tail))
+os_.tail = ' Only one here?'
+check('delete sentence on a single sentence', os_.pop_sentence() == len(' Only one here?') and os_.tail == '')
+os_.tail = ' Line one.' + chr(10) + 'Second line text'
+check('delete sentence stops at a new line', os_.pop_sentence() == len('Second line text') and os_.tail == ' Line one.' + chr(10), repr(os_.tail))
 print(ok, 'passed,', bad, 'failed')

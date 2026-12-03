@@ -213,6 +213,23 @@ def active_entries(d):
     return {k: v for k, v in d.items() if not re.fullmatch(r"<[^<>]*>", v.strip()) and k != v.strip()}
 
 
+def command_entries(d):
+    """The Voice In style commands in the dictionary: {spoken phrase: (kind, value)}.
+    <capitalize> capitalises the next word, <case:upper|default|sentence> sets the letter case. <enter> entries are
+    deliberately NOT turned into a plain Enter press (it sends chat messages): say "press enter" for that."""
+    out = {}
+    for k, v in d.items():
+        v = v.strip().lower()
+        key = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", k.lower())).strip()
+        if not key:
+            continue
+        if v == "<capitalize>":
+            out[key] = ("caps", 0)
+        elif v in ("<case:upper>", "<case:default>", "<case:sentence>"):
+            out[key] = ("case", v[6:-1])
+    return out
+
+
 def compile_dictionary(d):
     """One pass over the text, longest spoken phrase first, so a replacement is never replaced again."""
     entries = active_entries(d)
@@ -403,10 +420,28 @@ def fuzzy_command(text):
     return None
 
 
-def parse_command(text):
+def parse_command(text, extra=None):
     dl = parse_delete(text)
     if dl:
         return dl
+    if extra:   # the owner's own phrases from the dictionary (send message, caps on...): the whole phrase must match
+        key = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", text.lower())).strip()
+        if key in extra:
+            return extra[key]
+    t0 = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", "", text.lower())).strip()
+    if re.fullmatch(r"(?:delete|erase|remove|clear) (?:this |the |that )?line", t0):
+        return ("delete_line", 0)
+    if re.fullmatch(r"(?:delete|erase|remove|clear) (?:the |this |that )?(?:last |previous )?sentence", t0):
+        return ("delete_sentence", 0)
+    if t0 in ("redo", "redo that"):
+        return ("redo", 0)
+    # "backspace", "backspace 5", "backspace twenty characters": a number of characters (1 to 100)
+    m = re.fullmatch(r"(?:press )?back ?space(?: (\w+))?(?: (?:characters?|chars?|letters?|times?))?", t0)
+    if m:
+        w = m.group(1)
+        n = 1 if w is None else (int(w) if w.isdigit() else NUMBER_WORDS.get(w))
+        if n and 1 <= n <= 100:
+            return ("backspace", n)
     t = normalise(text)
     if t in ("new line", "newline"):
         return ("newline", 1)
@@ -545,14 +580,20 @@ class Output:
         self.typed = []   # what was typed, phrase by phrase, so a spoken "delete" knows how many characters to remove
         self.tail = ""    # the same text joined up (recent part only)
         self.dictionary = None   # the compiled personal dictionary
+        self.cmd_phrases = {}    # the dictionary's spoken commands (<enter>, <capitalize>, <case:...>)
+        self.cap_next = False    # "caps": the next word typed starts with a capital letter
+        self.case_mode = "default"   # "caps on" makes it "upper"; "caps off" and "sentence case" put it back
 
     def set_dictionary(self, d, names=None):
         self.dictionary = compile_dictionary(d)
+        self.cmd_phrases = command_entries(d)
         if names is not None:
             self.names = set(n.lower() for n in names)
 
     def reset(self):
         self.last = ""
+        self.cap_next = False
+        self.case_mode = "default"
         self.clear_tail()
 
     def newline(self, n):
@@ -577,6 +618,18 @@ class Output:
         self.tail = self.tail[:len(self.tail) - len(s)] if len(s) <= len(self.tail) else ""
         return len(s)
 
+    def pop_sentence(self):
+        """Forget the last sentence typed (up to the stop before it, or the last new line); returns how many characters."""
+        s = self.tail.rstrip()
+        core = s.rstrip(".?!\"')]")
+        start = 0
+        for m in re.finditer(r"([.?!][\"')\]]*)\s+|\n", core):
+            start = m.end(1) if (m.group(1) and "\n" not in m.group(0)) else m.end()   # keep a line break, drop a plain space
+        count = len(self.tail) - start
+        self.tail = self.tail[:start]
+        self.typed = []
+        return count
+
     def pop_words(self, n):
         """Forget the last n words (and the space before each); returns how many characters that was."""
         s = self.tail
@@ -591,6 +644,24 @@ class Output:
         return count
 
     def prepare(self, text):
+        # a spoken "caps" in front of the words ("caps hello") capitalises the first of them
+        caps = sorted((k for k, v in self.cmd_phrases.items() if v[0] == "caps"), key=len, reverse=True)
+        if caps:
+            m = re.match(r"\s*(?:" + "|".join(r"\s+".join(map(re.escape, k.split())) for k in caps) + r")\b[\s,.]*(?=\S)", text, re.I)
+            if m:
+                text = text[m.end():]
+                self.cap_next = True
+        out = self._prepare(text)
+        if out and self.cap_next:
+            self.cap_next = False
+            out = re.sub(r"[A-Za-z]", lambda m: m.group(0).upper(), out, count=1)
+            self.last = out.strip()
+        if out and self.case_mode == "upper":
+            out = out.upper()
+            self.last = out.strip()
+        return out
+
+    def _prepare(self, text):
         text = " ".join(text.split())
         # sounds in brackets or asterisks, such as [coughs] or (laughs)
         text = " ".join(re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text).split())
@@ -1790,6 +1861,35 @@ class App:
             o.last = ""
             log("undo")
             return
+        if kind == "redo":
+            press_keys([0x11, 0x59])
+            o.clear_tail()
+            o.last = ""
+            log("redo")
+            return
+        if kind == "delete_line":
+            press_keys([0x10, 0x24])          # Shift+Home: select back to the start of the line
+            press_backspace(1)
+            o.clear_tail()
+            o.last = "\n"                     # a line start: the next phrase begins with a capital
+            log("deleted the line")
+            return
+        if kind == "delete_sentence":
+            count = o.pop_sentence()
+            if count:
+                press_backspace(count)
+                o.last = o.tail[-200:].strip()
+                log("deleted the last sentence (%d characters)" % count)
+            else:
+                log("nothing to delete: Dictate has typed nothing since it started listening")
+            return
+        if kind == "backspace":
+            press_backspace(n)
+            o.tail = o.tail[:-n] if len(o.tail) > n else ""
+            o.typed = []
+            o.last = o.tail[-200:].strip()
+            log("backspace x%d" % n)
+            return
         if kind == "delete_that" and selected:
             press_backspace(1)                # removes the selection
             o.clear_tail()
@@ -1829,7 +1929,7 @@ class App:
             wait = self.hold_until - time.time()
             if wait > 0:
                 time.sleep(wait)   # a polish is still pasting: do not type or delete on top of it
-            cmd = parse_command(text) if text else None
+            cmd = parse_command(text, self.out.cmd_phrases) if text else None
             if cmd:
                 self.last_active = time.time()
             if self.selected and not (cmd and cmd[0] in ("delete_that", "select_all")):
@@ -1847,8 +1947,15 @@ class App:
                 press_keys([0x11, 0x56])
                 self.out.last = "."  # pasted text counts as a finished sentence; the next phrase starts a new one
                 self.out.clear_tail()  # the pasted length is unknown
-            elif cmd and cmd[0] in ("delete_that", "delete_words", "delete_all", "select_all", "undo"):
+            elif cmd and cmd[0] in ("delete_that", "delete_words", "delete_all", "select_all", "undo",
+                                    "delete_line", "delete_sentence", "backspace", "redo"):
                 self.do_delete(cmd)
+            elif cmd and cmd[0] == "caps":
+                self.out.cap_next = True
+                log("the next word will start with a capital")
+            elif cmd and cmd[0] == "case":
+                self.out.case_mode = "upper" if cmd[1] == "upper" else "default"
+                log("letter case: %s" % ("all capitals" if cmd[1] == "upper" else "normal"))
             elif cmd and cmd[0] == "stop":
                 self.stop("stopped by voice")
                 return
@@ -1984,7 +2091,8 @@ class App:
             self.out.set_dictionary(d, names)
             self.engine.names = names
             self.dict_seen = seen
-            log("dictionary: %d entries, %d usable here (%s)" % (len(d), len(active_entries(d)), status))
+            log("dictionary: %d entries, %d usable here, %d spoken commands (%s)" % (
+                len(d), len(active_entries(d)), len(command_entries(d)), status))
         return status
 
     def dictionary_loop(self):
