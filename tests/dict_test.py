@@ -222,4 +222,5 @@ os_.tail = ' Only one here?'
 check('delete sentence on a single sentence', os_.pop_sentence() == len(' Only one here?') and os_.tail == '')
 os_.tail = ' Line one.' + chr(10) + 'Second line text'
 check('delete sentence stops at a new line', os_.pop_sentence() == len('Second line text') and os_.tail == ' Line one.' + chr(10), repr(os_.tail))
+check('screenshot commands', all(d.parse_command(x) == ('screenshot', 0) for x in ('Screenshot.', 'Take a screenshot', 'snipping tool', 'Print screen.')) and d.parse_command('I took a screenshot yesterday') is None)
 print(ok, 'passed,', bad, 'failed')

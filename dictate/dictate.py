@@ -60,6 +60,7 @@ DEFAULTS = {
     "paste_after_ms": "450",   # wait after pasting, before the clipboard is put back as it was
     "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq (sends each phrase's audio over the internet; needs a key)
     "cloud_model": "whisper-large-v3-turbo",
+    "screenshot": "snip",     # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
     "npu_folder": "",        # the folder holding the NPU helper's own Python, the helper and its model (see surface/)
     "shared_dictionary": "",   # full path of dictionary.csv in a synced folder (Google Drive); empty = look for a ChatRite folder in My Drive
@@ -442,6 +443,10 @@ def parse_command(text, extra=None):
         n = 1 if w is None else (int(w) if w.isdigit() else NUMBER_WORDS.get(w))
         if n and 1 <= n <= 100:
             return ("backspace", n)
+    if t0 in ("screenshot", "take a screenshot", "take screenshot", "screen shot", "take a screen shot", "snip", "snip it",
+              "screen snip", "snipping tool", "open snipping tool", "open the snipping tool", "start snipping tool",
+              "print screen", "press print screen", "screen capture", "capture the screen", "capture screen"):
+        return ("screenshot", 0)
     t = normalise(text)
     if t in ("new line", "newline"):
         return ("newline", 1)
@@ -1843,6 +1848,20 @@ class App:
                     self.stop("timed out")
                 return
 
+    def screenshot(self):
+        """Spoken "screenshot": opens the Snipping Tool's capture overlay (the screen dims; drag to choose, or tap a mode).
+        With screenshot = printscreen in dictate.ini it presses the Print Screen key instead."""
+        if self.s.get("screenshot", "snip").strip().lower() == "printscreen":
+            press_keys([0x2C])
+            log("screenshot: pressed Print Screen")
+            return
+        try:
+            os.startfile("ms-screenclip:")    # Windows' own address for the Snipping Tool; no key presses involved
+            log("screenshot: opened the Snipping Tool")
+        except Exception as e:
+            log("screenshot: could not open the Snipping Tool (%r), pressing Print Screen instead" % (e,))
+            press_keys([0x2C])
+
     def do_delete(self, cmd):
         """Spoken deleting, counted from the text Dictate typed itself (see Output.pop_phrase and pop_words)."""
         kind, n = cmd
@@ -1950,6 +1969,8 @@ class App:
             elif cmd and cmd[0] in ("delete_that", "delete_words", "delete_all", "select_all", "undo",
                                     "delete_line", "delete_sentence", "backspace", "redo"):
                 self.do_delete(cmd)
+            elif cmd and cmd[0] == "screenshot":
+                self.screenshot()
             elif cmd and cmd[0] == "caps":
                 self.out.cap_next = True
                 log("the next word will start with a capital")
