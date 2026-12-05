@@ -436,6 +436,10 @@ def parse_command(text, extra=None):
         return ("delete_sentence", 0)
     if t0 in ("redo", "redo that"):
         return ("redo", 0)
+    if t0 in ("cut", "cut that", "cut it", "cut this", "cut the selection", "cut selection", "cut text", "cut the text"):
+        return ("cut", 0)
+    if t0 in ("copy", "copy that", "copy it", "copy this", "copy the selection", "copy selection", "copy text", "copy the text"):
+        return ("copy", 0)
     # "backspace", "backspace 5", "backspace twenty characters": a number of characters (1 to 100)
     m = re.fullmatch(r"(?:press )?back ?space(?: (\w+))?(?: (?:characters?|chars?|letters?|times?))?", t0)
     if m:
@@ -1880,6 +1884,17 @@ class App:
             o.last = ""
             log("undo")
             return
+        if kind == "copy":
+            press_keys([0x11, 0x43])          # Ctrl+C: nothing changes in the box, so a selection stays a selection
+            self.selected = selected
+            log("copy")
+            return
+        if kind == "cut":
+            press_keys([0x11, 0x58])          # Ctrl+X
+            o.clear_tail()                    # what was cut is unknown
+            o.last = "\n" if selected else ""
+            log("cut")
+            return
         if kind == "redo":
             press_keys([0x11, 0x59])
             o.clear_tail()
@@ -1951,7 +1966,7 @@ class App:
             cmd = parse_command(text, self.out.cmd_phrases) if text else None
             if cmd:
                 self.last_active = time.time()
-            if self.selected and not (cmd and cmd[0] in ("delete_that", "select_all")):
+            if self.selected and not (cmd and cmd[0] in ("delete_that", "select_all", "copy")):
                 # typing or another command replaces the selection, so what was typed before is gone
                 self.selected = False
                 self.out.clear_tail()
@@ -1967,7 +1982,7 @@ class App:
                 self.out.last = "."  # pasted text counts as a finished sentence; the next phrase starts a new one
                 self.out.clear_tail()  # the pasted length is unknown
             elif cmd and cmd[0] in ("delete_that", "delete_words", "delete_all", "select_all", "undo",
-                                    "delete_line", "delete_sentence", "backspace", "redo"):
+                                    "delete_line", "delete_sentence", "backspace", "redo", "cut", "copy"):
                 self.do_delete(cmd)
             elif cmd and cmd[0] == "screenshot":
                 self.screenshot()
