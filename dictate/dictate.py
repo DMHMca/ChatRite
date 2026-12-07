@@ -1738,8 +1738,12 @@ class App:
             self.start()
 
     def loop(self, q, stop_flag):
+        min_speech_ms = int(self.s.get("min_speech_ms", "300"))
+        if self.engine.cloud:
+            # Keep brief noises out of Groq even with the older 120 ms setting.
+            min_speech_ms = max(300, min_speech_ms)
         ep = Endpointer(silence_s=int(self.s.get("silence_ms", "600")) / 1000.0,
-                        min_speech_s=int(self.s.get("min_speech_ms", "300")) / 1000.0,
+                        min_speech_s=min_speech_ms / 1000.0,
                         threshold=float(self.s.get("threshold", "0")))
         idle = float(self.s.get("idle_timeout_s", "90"))
         t_on, heard, warned = time.time(), 0, False
