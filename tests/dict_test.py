@@ -224,4 +224,12 @@ os_.tail = ' Line one.' + chr(10) + 'Second line text'
 check('delete sentence stops at a new line', os_.pop_sentence() == len('Second line text') and os_.tail == ' Line one.' + chr(10), repr(os_.tail))
 check('screenshot commands', all(d.parse_command(x) == ('screenshot', 0) for x in ('Screenshot.', 'Take a screenshot', 'snipping tool', 'Print screen.')) and d.parse_command('I took a screenshot yesterday') is None)
 check('cut and copy commands', d.parse_command('Cut that.') == ('cut', 0) and d.parse_command('copy') == ('copy', 0) and d.parse_command('Select all.') == ('select_all', 0) and d.parse_command('copy the file to the server') is None and d.parse_command('please cut the budget') is None)
+oc2 = d.Output([]); oc2.set_dictionary(cmds, [])
+oc2.last = 'we said'
+check('caps in the middle of a phrase', oc2.prepare('hello caps goodbye') == ' hello Goodbye', oc2.prepare('hello caps goodbye'))
+oc2.last = 'we said'
+check('all caps in the middle of a phrase', oc2.prepare('hello all caps goodbye now') == ' hello GOODBYE now')
+oc2.last = 'we said'
+check('caps at the end applies to the next phrase', oc2.prepare('hello caps') == ' hello' and oc2.prepare('goodbye') == ' Goodbye')
+check('all caps alone is a command', d.parse_command('All caps.') == ('allcaps', 0))
 print(ok, 'passed,', bad, 'failed')

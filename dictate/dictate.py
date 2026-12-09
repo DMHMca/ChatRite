@@ -60,7 +60,8 @@ DEFAULTS = {
     "paste_after_ms": "450",   # wait after pasting, before the clipboard is put back as it was
     "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq (sends each phrase's audio over the internet; needs a key)
     "cloud_model": "whisper-large-v3-turbo",
-    "screenshot": "snip",     # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
+    "select_all": "page",     # what the spoken "select all" does: page = Ctrl+A (works on web pages too); field = only inside the text box
+    "screenshot": "snip",    # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
     "npu_folder": "",        # the folder holding the NPU helper's own Python, the helper and its model (see surface/)
     "shared_dictionary": "",   # full path of dictionary.csv in a synced folder (Google Drive); empty = look for a ChatRite folder in My Drive
@@ -436,6 +437,8 @@ def parse_command(text, extra=None):
         return ("delete_sentence", 0)
     if t0 in ("redo", "redo that"):
         return ("redo", 0)
+    if t0 in ("all caps", "allcaps"):
+        return ("allcaps", 0)
     if t0 in ("cut", "cut that", "cut it", "cut this", "cut the selection", "cut selection", "cut text", "cut the text"):
         return ("cut", 0)
     if t0 in ("copy", "copy that", "copy it", "copy this", "copy the selection", "copy selection", "copy text", "copy the text"):
@@ -591,6 +594,7 @@ class Output:
         self.dictionary = None   # the compiled personal dictionary
         self.cmd_phrases = {}    # the dictionary's spoken commands (<enter>, <capitalize>, <case:...>)
         self.cap_next = False    # "caps": the next word typed starts with a capital letter
+        self.upper_next = False  # "all caps": the next word typed is in capitals
         self.case_mode = "default"   # "caps on" makes it "upper"; "caps off" and "sentence case" put it back
 
     def set_dictionary(self, d, names=None):
@@ -602,6 +606,7 @@ class Output:
     def reset(self):
         self.last = ""
         self.cap_next = False
+        self.upper_next = False
         self.case_mode = "default"
         self.clear_tail()
 
@@ -654,17 +659,39 @@ class Output:
 
     def prepare(self, text):
         # a spoken "caps" in front of the words ("caps hello") capitalises the first of them
+        # "caps london" capitalises the next word (anywhere in the phrase); "all caps london" makes the whole word capitals
         caps = sorted((k for k, v in self.cmd_phrases.items() if v[0] == "caps"), key=len, reverse=True)
-        if caps:
-            m = re.match(r"\s*(?:" + "|".join(r"\s+".join(map(re.escape, k.split())) for k in caps) + r")\b[\s,.]*(?=\S)", text, re.I)
-            if m:
-                text = text[m.end():]
-                self.cap_next = True
+        alt = "|".join([r"all[\s-]?caps"] + [r"\s+".join(map(re.escape, k.split())) for k in caps])
+        rx = re.compile(r"\s*\b(" + alt + r")\b[\s,.]*(\w+)?", re.I)
+
+        def mark(m):
+            upper = re.match(r"all[\s-]?caps$", m.group(1), re.I) is not None
+            w = m.group(2)
+            if not w:                      # nothing follows in this phrase: it applies to the next phrase
+                later.append("upper" if upper else "cap")
+                return ""
+            if m.start() == 0:             # at the start of the phrase: applied once the phrase is prepared
+                if upper:
+                    self.upper_next = True
+                else:
+                    self.cap_next = True
+                return " " + w
+            return " " + (w.upper() if upper else w[0].upper() + w[1:])
+        later = []
+        text = rx.sub(mark, text)
         out = self._prepare(text)
+        if out and self.upper_next:
+            self.upper_next = False
+            out = re.sub(r"[A-Za-z]+", lambda m: m.group(0).upper(), out, count=1)
+            self.last = out.strip()
         if out and self.cap_next:
             self.cap_next = False
             out = re.sub(r"[A-Za-z]", lambda m: m.group(0).upper(), out, count=1)
             self.last = out.strip()
+        if "upper" in later:
+            self.upper_next = True
+        if "cap" in later:
+            self.cap_next = True
         if out and self.case_mode == "upper":
             out = out.upper()
             self.last = out.strip()
@@ -1874,7 +1901,11 @@ class App:
         selected = self.selected              # "select all" came just before
         self.selected = False
         if kind == "select_all":
-            select_field()
+            if self.s.get("select_all", "page").strip().lower() == "field":
+                select_field()                # only inside the text box being typed in
+            else:
+                press_keys([0x11, 0x41])      # Ctrl+A: a text box, or all the text on a web page or document
+                time.sleep(0.05)
             self.selected = True
             log("selected all")
             return
@@ -1986,6 +2017,9 @@ class App:
                 self.do_delete(cmd)
             elif cmd and cmd[0] == "screenshot":
                 self.screenshot()
+            elif cmd and cmd[0] == "allcaps":
+                self.out.upper_next = True
+                log("the next word will be in capitals")
             elif cmd and cmd[0] == "caps":
                 self.out.cap_next = True
                 log("the next word will start with a capital")
