@@ -437,7 +437,7 @@ def parse_command(text, extra=None):
         return ("delete_sentence", 0)
     if t0 in ("redo", "redo that"):
         return ("redo", 0)
-    if t0 in ("all caps", "allcaps"):
+    if t0 in ("all caps", "allcaps", "all cap", "all cats", "all cabs", "all cops", "all kaps"):
         return ("allcaps", 0)
     if t0 in ("cut", "cut that", "cut it", "cut this", "cut the selection", "cut selection", "cut text", "cut the text"):
         return ("cut", 0)
@@ -661,11 +661,16 @@ class Output:
         # a spoken "caps" in front of the words ("caps hello") capitalises the first of them
         # "caps london" capitalises the next word (anywhere in the phrase); "all caps london" makes the whole word capitals
         caps = sorted((k for k, v in self.cmd_phrases.items() if v[0] == "caps"), key=len, reverse=True)
-        alt = "|".join([r"all[\s-]?caps"] + [r"\s+".join(map(re.escape, k.split())) for k in caps])
+        # "all caps" is often heard as "all cats", "all cabs", "all cap", "all cops": those count in a short phrase only,
+        # so that a real sentence such as "all cats like fish" is not taken as the command
+        alt = "|".join([r"all[\s-]?(?:caps?|cabs|cats|cops|kaps)"] + [r"\s+".join(map(re.escape, k.split())) for k in caps])
         rx = re.compile(r"\s*\b(" + alt + r")\b[\s,.]*(\w+)?", re.I)
+        nwords = len(text.split())
 
         def mark(m):
-            upper = re.match(r"all[\s-]?caps$", m.group(1), re.I) is not None
+            upper = re.match(r"all[\s-]?(?:caps?|cabs|cats|cops|kaps)$", m.group(1), re.I) is not None
+            if upper and nwords > 4 and not re.search(r"caps$", m.group(1), re.I):
+                return m.group(0)         # a long sentence: leave "all cats" as it is
             w = m.group(2)
             if not w:                      # nothing follows in this phrase: it applies to the next phrase
                 later.append("upper" if upper else "cap")

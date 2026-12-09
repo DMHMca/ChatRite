@@ -232,4 +232,12 @@ check('all caps in the middle of a phrase', oc2.prepare('hello all caps goodbye 
 oc2.last = 'we said'
 check('caps at the end applies to the next phrase', oc2.prepare('hello caps') == ' hello' and oc2.prepare('goodbye') == ' Goodbye')
 check('all caps alone is a command', d.parse_command('All caps.') == ('allcaps', 0))
+oc3 = d.Output([]); oc3.set_dictionary(cmds, [])
+oc3.last = 'we said'
+check('all cats is heard as all caps in a short phrase', oc3.prepare('hello all cats goodbye') == ' hello GOODBYE')
+oc3.last = 'we said'
+check('all cabs and all cap too', oc3.prepare('hello all cabs goodbye') == ' hello GOODBYE' and d.Output([]).prepare('all cap yes') == 'YES')
+oc3.last = 'we said'
+check('a real sentence about cats is left alone', oc3.prepare('I think all cats like fish very much') == ' I think all cats like fish very much')
+check('all cats alone is the command', d.parse_command('All cats.') == ('allcaps', 0))
 print(ok, 'passed,', bad, 'failed')
