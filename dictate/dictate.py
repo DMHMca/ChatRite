@@ -222,7 +222,7 @@ def compile_dictionary(d):
     def spoken(k):
         # a short abbreviation may come out as "P.E.", "P E" or "p-e" as well as "PE"
         if re.fullmatch(r"[a-z]{2,3}", k):
-            return r"[.\s-]?".join(re.escape(c) for c in k)
+            return r"(?:[.-]\s*|\s+)?".join(re.escape(c) for c in k)
         return r"\s+".join(re.escape(w) for w in k.split())
     alt = "|".join(spoken(k) for k in keys)
     rx = re.compile(r"(?P<pre>\s*)(?<![A-Za-z0-9'])(?P<num>\d{1,2})?(?P<w>" + alt + r")(?![A-Za-z0-9'])(?P<post>[.,]?)(?P<sp>\s*)", re.I)
@@ -279,8 +279,7 @@ def build_prompt(names, previous):
     parts = ["British English spelling."]
     if names:
         parts.append("Names and terms: " + ", ".join(names[:60]) + ".")
-    if previous:
-        parts.append(previous[-120:])
+    # Keep earlier transcription out of the prompt to avoid duplicated text.
     return " ".join(parts)
 
 
@@ -594,6 +593,10 @@ class Output:
         text = " ".join(text.split())
         # sounds in brackets or asterisks, such as [coughs] or (laughs)
         text = " ".join(re.sub(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*", " ", text).split())
+        # Drop known subtitle credits and leading mouth-click transcriptions.
+        if re.fullmatch(r"closed[\s-]+caption(?:ing|s)?\s+by\s+kris\s+brandhagen(?:[.\s]+com)?[.!?]?", text, re.I):
+            return ""
+        text = re.sub(r"^(?:tch(?:[,.;:!?]+\s*|\s+|$))+", "", text, flags=re.I).lstrip()
         text = " ".join(apply_dictionary(self.dictionary, text).split())   # the personal dictionary
         # Whisper marks a phrase that starts or stops mid-thought with "..."; a pause is not an ellipsis.
         text = re.sub(r"^(?:\.{2,}|…)\s*", "", text)
@@ -610,7 +613,7 @@ class Output:
         text = text.strip()
         if not text:
             return ""
-        if normalise(text) in HALLUCINATIONS or is_hallucination(text):
+        if normalise(text) in HALLUCINATIONS | {"okay", "what is the name", "what is the name of the game", "so lets go what is the name of the game"} or is_hallucination(text):
             return ""
         words = normalise(text).split()
         if words and all(w in NOISES for w in words):
@@ -945,7 +948,9 @@ def type_text(s):
                 x = arr[j * 2 + k]
                 x.type = 1
                 x.u.ki = KEYBDINPUT(0, u, flags, 0, 0)
-        ctypes.windll.user32.SendInput(len(arr), arr, ctypes.sizeof(INPUT))
+        sent = ctypes.windll.user32.SendInput(len(arr), arr, ctypes.sizeof(INPUT))
+        if sent != len(arr):
+            raise RuntimeError("Windows accepted %d of %d dictation key events" % (sent, len(arr)))
         time.sleep(0.003)
 
 
@@ -1280,6 +1285,37 @@ class Engine:
         log("model ready on %s" % self.device)
 
     def transcribe(self, audio, previous):
+        if getattr(self, "cloud", False):
+            try:
+                import numpy as np
+                import webrtcvad
+            except ImportError:
+                webrtcvad = None
+            if webrtcvad is not None:
+                # Require sustained speech before boosting audio or sending it to Groq.
+                # A fresh detector keeps the previous phrase from affecting this one.
+                detector = webrtcvad.Vad(3)
+                pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+                frame_bytes = (RATE // 50) * 2
+                voiced = 0
+                longest = 0
+                first_voice = None
+                last_voice = 0
+                for offset in range(0, len(pcm) - frame_bytes + 1, frame_bytes):
+                    frame = pcm[offset:offset + frame_bytes]
+                    if detector.is_speech(frame, RATE):
+                        voiced += 1
+                        longest = max(longest, voiced)
+                        if first_voice is None:
+                            first_voice = offset // 2
+                        last_voice = (offset + frame_bytes) // 2
+                    else:
+                        voiced = 0
+                if longest < 8:
+                    log("discarded audio with no sustained speech before cloud transcription")
+                    return ""
+                padding = RATE // 5
+                audio = audio[max(0, first_voice - padding):last_voice + padding]
         if self.s.get("boost_quiet", "no") == "yes":
             # quiet microphone (some tablets): bring the loudest part of the phrase up to a good level
             peak = float(abs(audio).max()) if len(audio) else 0.0
@@ -1664,6 +1700,40 @@ class App:
                 return i
         return None
 
+    def open_microphone(self, sd, callback):
+        def open_stream():
+            device = self.pick_device()
+            if device is None:
+                device = sd.default.device[0]
+                if device < 0:
+                    raise sd.PortAudioError("Windows has no default microphone. Reconnect it, then try again.")
+            stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK,
+                                    device=device, callback=callback)
+            try:
+                stream.start()
+            except sd.PortAudioError:
+                try:
+                    stream.close()
+                except sd.PortAudioError:
+                    pass
+                raise
+            return stream
+
+        try:
+            if not sd._initialized:
+                sd._initialize()
+            return open_stream()
+        except sd.PortAudioError:
+            # Windows device IDs can change after a USB audio device disconnects.
+            # Refresh PortAudio only when this process has no active stream.
+            if self.sessions:
+                raise
+            log("refreshing microphone list after an open failure")
+            if sd._initialized:
+                sd._terminate()
+            sd._initialize()
+            return open_stream()
+
     def start(self):
         with self.session_lock:   # a tap and the hotkey at nearly the same moment must not start two sessions
             self._start()
@@ -1688,9 +1758,7 @@ class App:
             q.put(indata[:, 0].copy())
 
         try:
-            self.stream = sd.InputStream(samplerate=RATE, channels=1, dtype="float32", blocksize=BLOCK,
-                                         device=self.pick_device(), callback=cb)
-            self.stream.start()
+            self.stream = self.open_microphone(sd, cb)
             self.sessions.append((self.stream, flag))
             try:
                 self.mic_name = sd.query_devices(self.stream.device)["name"]
@@ -1817,11 +1885,12 @@ class App:
             log("nothing to delete: Dictate has typed nothing since it started listening")
 
     def handle(self, audio):
-        t0 = time.time()
+        t0 = time.monotonic()
+        typing_seconds = 0.0
         self.set_state("working")
         try:
             text = self.engine.transcribe(audio, self.out.last)
-            secs = time.time() - t0
+            secs = time.monotonic() - t0
             wait = self.hold_until - time.time()
             if wait > 0:
                 time.sleep(wait)   # a polish is still pasting: do not type or delete on top of it
@@ -1861,10 +1930,13 @@ class App:
             else:
                 typed = self.out.prepare(text)
                 if typed:
+                    typing_started = time.monotonic()
                     self.type_out(typed)
+                    typing_seconds = time.monotonic() - typing_started
                     self.out.remember(typed)
                     self.last_active = time.time()
-            log("phrase %.1fs of speech, %.2fs to recognise, %d characters" % (len(audio) / RATE, secs, len(text)))
+            log("phrase %.1fs of speech, %.2fs to recognise, %d characters, %.2fs to send keys or paste, %.2fs total processing"
+                % (len(audio) / RATE, secs, len(text), typing_seconds, time.monotonic() - t0))
         except Exception as e:
             log("phrase failed: %r" % (e,))
         finally:
