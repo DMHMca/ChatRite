@@ -11,6 +11,10 @@ import re
 import sys
 import time
 import queue
+import base64
+import socket
+import ssl
+import struct
 import threading
 import csv
 import io
@@ -61,6 +65,7 @@ DEFAULTS = {
     "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq, soniox = Soniox (both send each phrase's audio over the internet; each needs its own key)
     "cloud_model": "whisper-large-v3-turbo",
     "soniox_model": "stt-rt-v6",   # the Soniox real-time model (engine = soniox)
+    "soniox_streaming": "yes",   # yes = send the sound to Soniox while you speak (fast); no = send each phrase when it ends
     "local_fallback": "yes",   # yes = when the cloud engine fails (limit reached, no internet), that phrase is recognised on this PC instead
     "select_all": "page",     # what the spoken "select all" does: page = Ctrl+A (works on web pages too); field = only inside the text box
     "screenshot": "snip",    # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
@@ -1259,6 +1264,151 @@ def ask_key(target, text, name):
         log("key dialog failed: %r" % (e,))
 
 
+# ---------------------------------------------------------------- Soniox: audio is sent while you speak
+class SonioxStream:
+    """One phrase on one short Soniox real-time connection. The connection is made in the background the moment it is
+    created, audio is added with feed() while the person is still speaking, and finish() returns the words. Plain
+    standard-library sockets, so no extra package is needed."""
+    HOST = "stt-rt.soniox.com"
+
+    def __init__(self, key, model, terms):
+        self.key, self.model, self.terms = key, model, terms
+        self.q = queue.Queue()
+        self.words = []
+        self.error = None
+        self.done = threading.Event()
+        self.sock = None
+        self.buf = b""
+        self.wlock = threading.Lock()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    # -- audio in (float32, 16 kHz, mono)
+    def feed(self, audio):
+        import numpy as np
+        self.q.put((np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes())
+
+    def finish(self, timeout=10.0):
+        """Say the phrase is over and wait for the last words."""
+        self.q.put(None)
+        if not self.done.wait(timeout):
+            self.abort()
+            raise RuntimeError("Soniox took too long to answer")
+        if self.error:
+            raise RuntimeError(self.error)
+        return "".join(self.words).strip()
+
+    def abort(self):
+        self.q.put("abort")
+        self.done.set()
+        self._close()
+
+    def _close(self):
+        try:
+            if self.sock:
+                self.sock.close()
+        except Exception:
+            pass
+
+    # -- the WebSocket itself (RFC 6455, client side)
+    def _send(self, opcode, payload):
+        n = len(payload)
+        mask = os.urandom(4)
+        hdr = bytes([0x80 | opcode])
+        hdr += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
+        if n:
+            masked = (int.from_bytes(payload, "little") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "little")).to_bytes(n, "little")
+        else:
+            masked = b""
+        with self.wlock:
+            self.sock.sendall(hdr + mask + masked)
+
+    def _need(self, n):
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("Soniox closed the connection")
+            self.buf += chunk
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data
+
+    def _receive(self):
+        message = b""
+        while True:
+            b1, b2 = self._need(2)
+            op, n = b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._need(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._need(8))[0]
+            payload = self._need(n)
+            if op == 0x9:
+                self._send(0xA, payload)
+                continue
+            if op == 0x8:
+                return None
+            message += payload
+            if b1 & 0x80:
+                return message.decode("utf-8", "replace")
+
+    def _read(self):
+        try:
+            while True:
+                msg = self._receive()
+                if msg is None:
+                    break
+                ans = json.loads(msg)
+                if ans.get("error_code"):
+                    self.error = "Soniox said %s (%s)" % (ans.get("error_code"), ans.get("error_type", "error"))
+                    break
+                for t in ans.get("tokens") or []:
+                    if t.get("is_final", True):
+                        self.words.append(t.get("text", ""))
+                if ans.get("finished"):
+                    break
+        except Exception as e:
+            if not self.done.is_set():
+                self.error = str(e) or repr(e)
+        self.done.set()
+
+    def _run(self):
+        try:
+            sock = socket.create_connection((self.HOST, 443), timeout=15)
+            self.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.HOST)
+            wskey = base64.b64encode(os.urandom(16)).decode()
+            self.sock.sendall(("GET /transcribe-websocket HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                               "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n"
+                               "User-Agent: ChatRite-Dictate\r\n\r\n" % (self.HOST, wskey, self.key)).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("Soniox closed the connection")
+                head += chunk
+            head, _, self.buf = head.partition(b"\r\n\r\n")
+            status = head.split(b"\r\n", 1)[0].decode("latin-1")
+            if " 101 " not in status:
+                raise RuntimeError("Soniox said %s" % status.split(" ", 1)[-1][:60])
+            config = {"model": self.model, "audio_format": "pcm_s16le", "sample_rate": RATE, "num_channels": 1,
+                      "language_hints": ["en"]}
+            if self.terms:
+                config["context"] = {"general": [{"key": "language", "value": "British English"}], "terms": self.terms}
+            self._send(0x1, json.dumps(config).encode("utf-8"))
+            threading.Thread(target=self._read, daemon=True).start()
+            while True:
+                item = self.q.get()
+                if item == "abort":
+                    return
+                if item is None:
+                    self._send(0x1, b"")      # an empty text frame ends the stream
+                    return
+                for i in range(0, len(item), 65536):
+                    self._send(0x2, item[i:i + 65536])
+        except Exception as e:
+            if not self.done.is_set():
+                self.error = str(e) or repr(e)
+                self.done.set()
+
+
 # ---------------------------------------------------------------- the speech engine
 class Engine:
     def __init__(self, settings):
@@ -1368,102 +1518,18 @@ class Engine:
             parts.append((ans.get("text") or "").strip())
         return " ".join(p for p in parts if p)
 
-    # --- the Soniox engine: one short real-time connection per phrase (the key is sent in the Authorization header)
+    # --- the Soniox engine (see SonioxStream): a phrase sent whole, used when streaming is off or has failed
     def soniox_text(self, audio, previous):
-        import base64
-        import socket
-        import ssl
-        import struct
         import numpy as np
+        st = self.soniox_stream()
+        st.feed(audio)
+        return st.finish()
+
+    def soniox_stream(self):
         key = get_groq_key(SONIOX_TARGET)
         if not key:
             raise RuntimeError("no Soniox key")
-        host = "stt-rt.soniox.com"
-        sock = socket.create_connection((host, 443), timeout=15)
-        try:
-            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
-            wskey = base64.b64encode(os.urandom(16)).decode()
-            sock.sendall(("GET /transcribe-websocket HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                          "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n"
-                          "User-Agent: ChatRite-Dictate\r\n\r\n" % (host, wskey, key)).encode("ascii"))
-            head = b""
-            while b"\r\n\r\n" not in head:
-                chunk = sock.recv(4096)
-                if not chunk:
-                    raise RuntimeError("Soniox closed the connection")
-                head += chunk
-            head, _, rest = head.partition(b"\r\n\r\n")
-            status = head.split(b"\r\n", 1)[0].decode("latin-1")
-            if " 101 " not in status:
-                raise RuntimeError("Soniox said %s" % status.split(" ", 1)[-1][:60])
-            buf = [rest]
-
-            def send(opcode, payload):
-                mask = os.urandom(4)
-                n = len(payload)
-                hdr = bytes([0x80 | opcode])
-                hdr += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
-                sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
-
-            def need(n):
-                while sum(len(b) for b in buf) < n:
-                    chunk = sock.recv(65536)
-                    if not chunk:
-                        raise RuntimeError("Soniox closed the connection")
-                    buf.append(chunk)
-                data = b"".join(buf)
-                buf[:] = [data[n:]]
-                return data[:n]
-
-            def receive():
-                """One whole message (text frames only matter here); answers pings, stops at a close."""
-                message = b""
-                while True:
-                    b1, b2 = need(2)
-                    op, n = b1 & 0x0F, b2 & 0x7F
-                    if n == 126:
-                        n = struct.unpack(">H", need(2))[0]
-                    elif n == 127:
-                        n = struct.unpack(">Q", need(8))[0]
-                    payload = need(n)
-                    if op == 0x9:
-                        send(0xA, payload)
-                        continue
-                    if op == 0x8:
-                        return None
-                    message += payload
-                    if b1 & 0x80:
-                        return message.decode("utf-8", "replace")
-
-            terms = [n for n in self.names[:60] if n]
-            config = {"model": self.s.get("soniox_model", "stt-rt-v6").strip() or "stt-rt-v6", "audio_format": "pcm_s16le",
-                      "sample_rate": RATE, "num_channels": 1, "language_hints": ["en"]}
-            if terms:
-                config["context"] = {"general": [{"key": "language", "value": "British English"}], "terms": terms}
-            send(0x1, json.dumps(config).encode("utf-8"))
-            pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
-            for i in range(0, len(pcm), 65536):
-                send(0x2, pcm[i:i + 65536])
-            send(0x1, b"")      # an empty text frame ends the stream
-            words = []
-            while True:
-                msg = receive()
-                if msg is None:
-                    break
-                ans = json.loads(msg)
-                if ans.get("error_code"):
-                    raise RuntimeError("Soniox said %s (%s)" % (ans.get("error_code"), ans.get("error_type", "error")))
-                for t in ans.get("tokens") or []:
-                    if t.get("is_final", True):
-                        words.append(t.get("text", ""))
-                if ans.get("finished"):
-                    break
-            return "".join(words).strip()
-        finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
+        return SonioxStream(key, self.s.get("soniox_model", "stt-rt-v6").strip() or "stt-rt-v6", [n for n in self.names[:60] if n])
 
     def ready(self):
         return self.model is not None or getattr(self, "npu", None) is not None or getattr(self, "cloud", False)
@@ -2070,6 +2136,12 @@ class App:
                         threshold=float(self.s.get("threshold", "0")))
         idle = float(self.s.get("idle_timeout_s", "90"))
         t_on, heard, warned = time.time(), 0, False
+        import numpy as np
+        stream = None
+        streaming = bool(self.engine.cloud and getattr(self.engine, "cloud_kind", "") == "soniox"
+                         and self.s.get("soniox_streaming", "yes").strip().lower() == "yes")
+        if streaming:
+            log("streaming to Soniox while you speak")
         while not stop_flag.is_set():
             try:
                 blk = q.get(timeout=0.2)
@@ -2084,10 +2156,26 @@ class App:
                 log("no sound from the microphone in 15 seconds (%s)" % getattr(self, "mic_name", "?"))
                 self.say("No sound from the microphone (%s). Check which microphone Windows is using." % getattr(self, "mic_name", "?"))
             if blk is not None:
-                for utt in ep.feed(blk):
+                was_in = ep.in_speech
+                utts = ep.feed(blk)
+                if streaming:
+                    try:
+                        if not was_in and ep.in_speech:        # speech has just begun: open Soniox and send what we have so far
+                            stream = self.engine.soniox_stream()
+                            stream.feed(np.concatenate(ep.buf))
+                        elif was_in and ep.in_speech and stream is not None:
+                            stream.feed(blk)
+                    except Exception as e:
+                        log("streaming could not start: %s" % (e,))
+                        stream = None
+                    if was_in and not ep.in_speech and stream is not None and not utts:
+                        stream.abort()                        # too short to be speech: nothing to recognise
+                        stream = None
+                for utt in utts:
                     if stop_flag.is_set():
                         break          # switched off while the phrase was being cut: do not type it
-                    self.handle(utt)
+                    st, stream = stream, None
+                    self.handle(utt, st)
             # "quiet" means nothing was understood: a fan, a television or a clatter must not keep it switched on
             if idle > 0 and not ep.in_speech and not self.busy and time.time() - self.last_active > idle and q.empty():
                 self.say("Switched off after %d seconds of quiet." % idle)
@@ -2201,12 +2289,19 @@ class App:
         else:
             log("nothing to delete: Dictate has typed nothing since it started listening")
 
-    def handle(self, audio):
+    def handle(self, audio, stream=None):
         t0 = time.monotonic()
         typing_seconds = 0.0
         self.set_state("working")
         try:
-            text = self.engine.transcribe(audio, self.out.last)
+            text = None
+            if stream is not None:
+                try:
+                    text = stream.finish()
+                except Exception as e:
+                    log("streaming engine failed: %s (sending the phrase whole instead)" % (e,))
+            if text is None:
+                text = self.engine.transcribe(audio, self.out.last)
             secs = time.monotonic() - t0
             wait = self.hold_until - time.time()
             if wait > 0:
