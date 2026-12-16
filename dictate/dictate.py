@@ -58,8 +58,10 @@ DEFAULTS = {
     "paste_keys": "ctrl+v",    # the paste keys the remote machine understands (a Mac may need another combination)
     "paste_before_ms": "350",  # wait after filling the clipboard, so a remote tool can carry it across
     "paste_after_ms": "450",   # wait after pasting, before the clipboard is put back as it was
-    "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq (sends each phrase's audio over the internet; needs a key)
+    "engine": "default",      # default = graphics card or processor; npu = the Snapdragon NPU (Surface Pro; needs npu_folder); cloud = Groq, soniox = Soniox (both send each phrase's audio over the internet; each needs its own key)
     "cloud_model": "whisper-large-v3-turbo",
+    "soniox_model": "stt-rt-v6",   # the Soniox real-time model (engine = soniox)
+    "local_fallback": "yes",   # yes = when the cloud engine fails (limit reached, no internet), that phrase is recognised on this PC instead
     "select_all": "page",     # what the spoken "select all" does: page = Ctrl+A (works on web pages too); field = only inside the text box
     "screenshot": "snip",    # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
@@ -1152,9 +1154,11 @@ def already_running():
 
 # ---------------------------------------------------------------- the Groq key (kept in Windows Credential Manager, never in a file)
 GROQ_TARGET = "ChatRite Groq"
+SONIOX_TARGET = "ChatRite Soniox"
 
 
-def get_groq_key():
+def get_groq_key(target=None):
+    target = target or GROQ_TARGET
     import ctypes
     from ctypes import wintypes
 
@@ -1165,7 +1169,7 @@ def get_groq_key():
                     ("Attrs", ctypes.c_void_p), ("Alias", wintypes.LPWSTR), ("User", wintypes.LPWSTR)]
     try:
         p = ctypes.POINTER(CRED)()
-        if not ctypes.windll.advapi32.CredReadW(GROQ_TARGET, 1, 0, ctypes.byref(p)):
+        if not ctypes.windll.advapi32.CredReadW(target, 1, 0, ctypes.byref(p)):
             return ""
         c = p.contents
         key = bytes(c.Blob[:c.BlobSize]).decode("utf-16-le")
@@ -1175,7 +1179,8 @@ def get_groq_key():
         return ""
 
 
-def set_groq_key(key):
+def set_groq_key(key, target=None):
+    target = target or GROQ_TARGET
     import ctypes
     from ctypes import wintypes
 
@@ -1188,7 +1193,7 @@ def set_groq_key(key):
     arr = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
     c = CRED()
     c.Type = 1
-    c.TargetName = GROQ_TARGET
+    c.TargetName = target
     c.BlobSize = len(blob)
     c.Blob = ctypes.cast(arr, ctypes.POINTER(ctypes.c_ubyte))
     c.Persist = 2
@@ -1197,11 +1202,12 @@ def set_groq_key(key):
 
 
 KEY_DIALOG = r'''
+import sys
 import tkinter as tk
 r = tk.Tk()
 r.title("ChatRite Dictate: cloud speech")
 r.attributes("-topmost", True)
-tk.Label(r, justify="left", wraplength=420, text="Paste your Groq key (it starts with gsk_). You can make one at console.groq.com/keys.\n\nIt is kept in Windows' own protected storage on this PC, not in any file. While the cloud engine is on, the sound of each phrase you dictate is sent to Groq.").pack(padx=14, pady=10)
+tk.Label(r, justify="left", wraplength=420, text=sys.argv[1]).pack(padx=14, pady=10)
 e = tk.Entry(r, show="*", width=50)
 e.pack(padx=14)
 e.focus_set()
@@ -1215,7 +1221,22 @@ print(out[0].strip() if out else "", end="")
 '''
 
 
+GROQ_DIALOG_TEXT = ("Paste your Groq key (it starts with gsk_). You can make one at console.groq.com/keys.\n\nIt is kept in Windows' own "
+                    "protected storage on this PC, not in any file. While the cloud engine is on, the sound of each phrase you dictate is sent to Groq.")
+SONIOX_DIALOG_TEXT = ("Paste your Soniox API key. You can find or make one in the Soniox console (console.soniox.com), under API keys.\n\n"
+                      "It is kept in Windows' own protected storage on this PC, not in any file. While the Soniox engine is on, the sound of each "
+                      "phrase you dictate is sent to Soniox.")
+
+
 def ask_groq_key():
+    ask_key(GROQ_TARGET, GROQ_DIALOG_TEXT, "Groq")
+
+
+def ask_soniox_key():
+    ask_key(SONIOX_TARGET, SONIOX_DIALOG_TEXT, "Soniox")
+
+
+def ask_key(target, text, name):
     """Show a small password box; the key goes straight into Windows Credential Manager."""
     try:
         py = sys.executable
@@ -1226,14 +1247,14 @@ def ask_groq_key():
             p = os.path.join(sys.base_prefix, "tcl", sub)
             if not env.get(var) and os.path.exists(os.path.join(p, probe)):
                 env[var] = p
-        res = subprocess.run([py, "-c", KEY_DIALOG], capture_output=True, text=True, timeout=600, env=env,
+        res = subprocess.run([py, "-c", KEY_DIALOG, text], capture_output=True, text=True, timeout=600, env=env,
                              creationflags=0x08000000)
         out = res.stdout.strip()
         if not out and res.stderr.strip():
             log("key dialog problem: " + res.stderr.strip().splitlines()[-1][:150])
         if out:
-            set_groq_key(out)
-            log("a Groq key was saved")
+            set_groq_key(out, target)
+            log("a %s key was saved" % name)
     except Exception as e:
         log("key dialog failed: %r" % (e,))
 
@@ -1347,17 +1368,125 @@ class Engine:
             parts.append((ans.get("text") or "").strip())
         return " ".join(p for p in parts if p)
 
+    # --- the Soniox engine: one short real-time connection per phrase (the key is sent in the Authorization header)
+    def soniox_text(self, audio, previous):
+        import base64
+        import socket
+        import ssl
+        import struct
+        import numpy as np
+        key = get_groq_key(SONIOX_TARGET)
+        if not key:
+            raise RuntimeError("no Soniox key")
+        host = "stt-rt.soniox.com"
+        sock = socket.create_connection((host, 443), timeout=15)
+        try:
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+            wskey = base64.b64encode(os.urandom(16)).decode()
+            sock.sendall(("GET /transcribe-websocket HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                          "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n"
+                          "User-Agent: ChatRite-Dictate\r\n\r\n" % (host, wskey, key)).encode("ascii"))
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("Soniox closed the connection")
+                head += chunk
+            head, _, rest = head.partition(b"\r\n\r\n")
+            status = head.split(b"\r\n", 1)[0].decode("latin-1")
+            if " 101 " not in status:
+                raise RuntimeError("Soniox said %s" % status.split(" ", 1)[-1][:60])
+            buf = [rest]
+
+            def send(opcode, payload):
+                mask = os.urandom(4)
+                n = len(payload)
+                hdr = bytes([0x80 | opcode])
+                hdr += bytes([0x80 | n]) if n < 126 else (bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536 else bytes([0x80 | 127]) + struct.pack(">Q", n))
+                sock.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+
+            def need(n):
+                while sum(len(b) for b in buf) < n:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        raise RuntimeError("Soniox closed the connection")
+                    buf.append(chunk)
+                data = b"".join(buf)
+                buf[:] = [data[n:]]
+                return data[:n]
+
+            def receive():
+                """One whole message (text frames only matter here); answers pings, stops at a close."""
+                message = b""
+                while True:
+                    b1, b2 = need(2)
+                    op, n = b1 & 0x0F, b2 & 0x7F
+                    if n == 126:
+                        n = struct.unpack(">H", need(2))[0]
+                    elif n == 127:
+                        n = struct.unpack(">Q", need(8))[0]
+                    payload = need(n)
+                    if op == 0x9:
+                        send(0xA, payload)
+                        continue
+                    if op == 0x8:
+                        return None
+                    message += payload
+                    if b1 & 0x80:
+                        return message.decode("utf-8", "replace")
+
+            terms = [n for n in self.names[:60] if n]
+            config = {"model": self.s.get("soniox_model", "stt-rt-v6").strip() or "stt-rt-v6", "audio_format": "pcm_s16le",
+                      "sample_rate": RATE, "num_channels": 1, "language_hints": ["en"]}
+            if terms:
+                config["context"] = {"general": [{"key": "language", "value": "British English"}], "terms": terms}
+            send(0x1, json.dumps(config).encode("utf-8"))
+            pcm = (np.clip(audio, -1, 1) * 32767).astype("<i2").tobytes()
+            for i in range(0, len(pcm), 65536):
+                send(0x2, pcm[i:i + 65536])
+            send(0x1, b"")      # an empty text frame ends the stream
+            words = []
+            while True:
+                msg = receive()
+                if msg is None:
+                    break
+                ans = json.loads(msg)
+                if ans.get("error_code"):
+                    raise RuntimeError("Soniox said %s (%s)" % (ans.get("error_code"), ans.get("error_type", "error")))
+                for t in ans.get("tokens") or []:
+                    if t.get("is_final", True):
+                        words.append(t.get("text", ""))
+                if ans.get("finished"):
+                    break
+            return "".join(words).strip()
+        finally:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
     def ready(self):
         return self.model is not None or getattr(self, "npu", None) is not None or getattr(self, "cloud", False)
 
     def load(self, say):
         self.npu = None
         self.cloud = False
+        if self.s.get("engine", "default").strip().lower() == "soniox":
+            if not get_groq_key(SONIOX_TARGET):
+                ask_soniox_key()
+            if get_groq_key(SONIOX_TARGET):
+                self.cloud = True
+                self.cloud_kind = "soniox"
+                self.device = "cloud (Soniox)"
+                log("model ready on the cloud engine (Soniox)")
+                return
+            say("No Soniox key was entered, so using the processor instead.")
         if self.s.get("engine", "default").strip().lower() == "cloud":
             if not get_groq_key():
                 ask_groq_key()
             if get_groq_key():
                 self.cloud = True
+                self.cloud_kind = "groq"
                 self.device = "cloud (Groq)"
                 log("model ready on the cloud engine")
                 return
@@ -1435,10 +1564,24 @@ class Engine:
                 audio = (audio * (0.3 / peak)).astype("float32")
         if getattr(self, "cloud", False):
             try:
+                if getattr(self, "cloud_kind", "groq") == "soniox":
+                    return self.soniox_text(audio, previous)
                 return self.cloud_text(audio, previous)
             except Exception as e:
-                log("cloud engine failed: %s" % (e,))
-                return ""
+                reason = str(e)
+                if "429" in reason:
+                    reason += " (the allowance or rate limit is used up)"
+                log("cloud engine failed: %s" % reason)
+                if self.s.get("local_fallback", "yes").strip().lower() != "yes":
+                    return ""
+                if self.model is None:
+                    try:
+                        log("loading the local model so phrases still work while the cloud engine fails")
+                        self.load_normal(lambda m: log(m))
+                    except Exception as e2:
+                        log("the local model could not be loaded: %r" % (e2,))
+                        return ""
+                log("recognising this phrase on this PC instead")
         if getattr(self, "npu", None) is not None:
             try:
                 text, lp = self.npu_text(audio)
@@ -2335,6 +2478,7 @@ class App:
             pystray.MenuItem("Edit my words and names",lambda i, it: os.startfile(VOCAB) if os.path.exists(VOCAB) else None),
             pystray.MenuItem("Edit my dictionary (shared)", lambda i, it: self.edit_dictionary()),
             pystray.MenuItem("Cloud speech: enter or change my Groq key...", lambda i, it: threading.Thread(target=ask_groq_key, daemon=True).start()),
+            pystray.MenuItem("Cloud speech: enter or change my Soniox key...", lambda i, it: threading.Thread(target=ask_soniox_key, daemon=True).start()),
             pystray.MenuItem("Settings file", lambda i, it: os.startfile(INI)),
             pystray.MenuItem("Open the log folder", lambda i, it: os.startfile(DATA)),
             pystray.MenuItem("Check for updates now", lambda i, it: threading.Thread(target=self.check_update, args=(True,), daemon=True).start()),
