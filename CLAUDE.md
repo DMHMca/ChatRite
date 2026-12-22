@@ -1,6 +1,6 @@
 # ChatRite: project brief for Claude Code
 
-Read this first, then `HANDOVER.md` (the full history, decisions, current state and next steps).
+`HANDOVER.md` holds the history, decisions, current state and next steps. Read the section you need rather than all of it.
 
 ## The owner and how to work with them
 
@@ -18,17 +18,17 @@ Read this first, then `HANDOVER.md` (the full history, decisions, current state 
 
 ## What this project is
 
-Local dictation tools for Windows, running on his RTX 4080 laptop (this machine):
+Local dictation tools for Windows, running on his RTX 4080 laptop:
 
 - `cleanup/cleanup.ahk`: ChatRite, AutoHotkey v2. Ctrl+Shift+Space fixes wrong words in selected text; Ctrl+Shift+Alt+Space polishes punctuation and capitals. Talks to Ollama at `http://127.0.0.1:11434`. Installs and starts Dictate. Self-updating.
 - `dictate/dictate.py`: ChatRite Dictate, Python. Always-listening voice typing with Whisper `large-v3-turbo` on the GPU, typed into any window. Spoken commands: new line, new paragraph, stop dictation, polish, and spoken punctuation. Self-updating.
 - Ollama runs `qwen2.5:7b` (upgrade: `qwen2.5:14b`).
 
-A second machine, a Surface Pro 11 (ARM, no NVIDIA), needs a cloud engine (Soniox). Not started; do the 4080 first.
+A second machine, a Surface Pro 11 (ARM, no NVIDIA), is separate work: see `SURFACE.md`, and use the `surface` branch, never `main`.
 
 ## Files
 
-See the file map in `HANDOVER.md` section 5. Pure logic is tested with `python tests/dict_test.py` (25 checks). Everything touching AutoHotkey, the microphone, the GPU, the clipboard, SendInput and the tray can only be run on Windows, which is where you now are: run it.
+See the file map in `HANDOVER.md` section 5. Pure logic is tested with `python tests/dict_test.py` (25 checks). Everything touching AutoHotkey, the microphone, the GPU, the clipboard, SendInput and the tray can only be run on Windows. If you are on Windows, run it; if not, say it is untested.
 
 ## Releasing (the programs update themselves from GitHub Pages)
 
@@ -47,6 +47,6 @@ See the file map in `HANDOVER.md` section 5. Pure logic is tested with `python t
 - Nothing may leave the PC except Ollama on 127.0.0.1, GitHub Pages update checks, and one-off model downloads.
 - Allow every hotkey to be changed in `dictate.ini`. Claude's desktop app owns Ctrl+Alt+Space.
 
-## Current state and first jobs
+## Current state
 
-Both programs are at version 10. Read `HANDOVER.md` sections 4 and 11. In short: verify everything on this machine first (spoken "polish", dictation with `smart_stops = no`, speed), then fix defaults (hotkey, `smart_stops`, the misleading "first time it downloads" log line), then move the project to its own repository with the careful update-address migration in section 12, then try the 14b model, then the Surface Pro engine.
+See `HANDOVER.md` sections 4 (state) and 11 (next steps). The version numbers are in `cleanup/version.txt` and `dictate/version.txt`.
