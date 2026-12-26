@@ -70,6 +70,7 @@ DEFAULTS = {
     "select_all": "page",     # what the spoken "select all" does: page = Ctrl+A (works on web pages too); field = only inside the text box
     "screenshot": "snip",    # what the spoken "screenshot" does: snip = open the Snipping Tool; printscreen = press the Print Screen key
     "npu_model": "",           # base or small: which NPU model in that folder to use (small is slower, more accurate)
+    "kvm_usb": "",           # opt in: USB hardware ID of the switched mic, also set microphone by name
     "npu_folder": "",        # the folder holding the NPU helper's own Python, the helper and its model (see surface/)
     "shared_dictionary": "",   # full path of dictionary.csv in a synced folder (Google Drive); empty = look for a ChatRite folder in My Drive
 }
@@ -716,7 +717,10 @@ class Output:
         if re.fullmatch(r"closed[\s-]+caption(?:ing|s)?\s+by\s+kris\s+brandhagen(?:[.\s]+com)?[.!?]?", text, re.I):
             return ""
         text = re.sub(r"^(?:tch(?:[,.;:!?]+\s*|\s+|$))+", "", text, flags=re.I).lstrip()
+        # Remove inferred pauses before expanding deliberately dictated marks.
+        text = re.sub(r"\s*\u2014+\s*", " ", text).strip()
         text = " ".join(apply_dictionary(self.dictionary, text).split())   # the personal dictionary
+        text = re.sub(r"\bem dash\b", "\u2014", text, flags=re.I)
         # Whisper marks a phrase that starts or stops mid-thought with "..."; a pause is not an ellipsis.
         text = re.sub(r"^(?:\.{2,}|…)\s*", "", text)
         text = re.sub(r"\s*(?:\.{2,}|…)$", "", text)
@@ -1945,6 +1949,21 @@ class FloatButton:
                 pass
 
 
+def usb_present(hardware):
+    """Read present USB interfaces independently of PortAudio's cached device list."""
+    import ctypes
+    cm = ctypes.windll.cfgmgr32
+    size = ctypes.c_ulong()
+    flags = 0x101  # CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT
+    if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), "USB", flags):
+        return None
+    buf = ctypes.create_unicode_buffer(size.value)
+    if cm.CM_Get_Device_ID_ListW("USB", buf, size.value, flags):
+        return None
+    return any(item.upper().startswith("USB\\" + hardware.upper() + "\\")
+               for item in buf[:].split("\0"))
+
+
 class App:
     def __init__(self):
         self.s = load_settings()
@@ -1962,6 +1981,9 @@ class App:
         self.selected = False   # true just after the spoken "select all"
         self.hold_until = 0.0   # nothing is typed or deleted before this time (a polish is pasting)
         self.session_lock = threading.RLock()
+        self.kvm = self.s.get("kvm_usb", "").strip() if self.s.get("microphone", "").strip() else ""
+        self.usb_seen = None
+        self.retry_at = None
         self.sessions = []               # (stream, flag) of every listening session that is running
         self.last_active = time.time()   # when something was last typed or a command was understood (not just noise)
         self.beeps = self.s.get("beeps", "yes") == "yes"
@@ -1993,6 +2015,7 @@ class App:
         try:
             self.icon.icon = self.img(state)
             self.icon.title = {"listening": "ChatRite Dictate: listening", "working": "ChatRite Dictate: working",
+                               "connecting": "ChatRite Dictate: waiting for microphone audio",
                                "off": "ChatRite Dictate: off (%s to start)" % self.s.get("hotkey")}[state]
         except Exception:
             pass
@@ -2025,6 +2048,8 @@ class App:
         def open_stream():
             device = self.pick_device()
             if device is None:
+                if self.kvm:
+                    raise sd.PortAudioError("Waiting for the configured KVM microphone")
                 device = sd.default.device[0]
                 if device < 0:
                     raise sd.PortAudioError("Windows has no default microphone. Reconnect it, then try again.")
@@ -2055,12 +2080,54 @@ class App:
             sd._initialize()
             return open_stream()
 
+    def check_kvm(self, present, now):
+        if present is None:
+            return
+        with self.session_lock:
+            if present != self.usb_seen:
+                self.usb_seen = present
+                if not present:
+                    self.stop("KVM microphone disconnected")
+                    return
+                if not self.listening:
+                    self.retry_at = now + 1
+            if not present:
+                return
+            if self.listening:
+                if self.worker.is_alive() and now - self.frame_clock[0] < 3:
+                    if self.frame_clock[1] and self.state == "connecting":
+                        self.set_state("listening")
+                    return
+                self.stop("microphone stream stalled")
+                self.retry_at = now + 1
+            if self.retry_at is None or now < self.retry_at:
+                return
+            if self.worker and self.worker.is_alive():
+                return  # let the previous recognition finish before resetting Output
+            self.retry_at = now + 5
+            import sounddevice as sd
+            if sd._initialized:
+                sd._terminate()
+            sd._initialize()
+            self._start()
+
+    def kvm_loop(self):
+        while True:
+            try:
+                self.check_kvm(usb_present(self.kvm), time.monotonic())
+            except Exception as e:
+                log("KVM check failed: " + type(e).__name__)
+                time.sleep(4)
+            time.sleep(0.5)
+
     def start(self):
         with self.session_lock:   # a tap and the hotkey at nearly the same moment must not start two sessions
             self._start()
 
     def _start(self):
         if self.listening:
+            return
+        if self.kvm and self.usb_seen is False:
             return
         if not self.engine.ready():
             self.say("Still loading the speech model. Try again in a moment.")
@@ -2075,7 +2142,11 @@ class App:
         q = queue.Queue()
         self.q = q
 
+        self.frame_clock = clock = [time.monotonic(), False]
+
         def cb(indata, frames, t, status):
+            clock[0] = time.monotonic()
+            clock[1] = True
             q.put(indata[:, 0].copy())
 
         try:
@@ -2088,19 +2159,22 @@ class App:
             log("microphone: %s" % self.mic_name)
         except Exception as e:
             log("microphone failed: %r" % (e,))
-            self.say("Could not open the microphone: %s" % e)
-            beep("warn", self.beeps)
+            if self.retry_at is None:
+                self.say("Could not open the microphone: %s" % e)
+                beep("warn", self.beeps)
             return
         self.listening = True
+        self.retry_at = None
         self.last_active = time.time()
         self.worker = threading.Thread(target=self.loop, args=(q, flag), daemon=True)
         self.worker.start()
-        self.set_state("listening")
+        self.set_state("connecting" if self.kvm and not clock[1] else "listening")
         beep("on", self.beeps)
         log("listening started")
 
     def stop(self, why="stopped"):
         with self.session_lock:
+            self.retry_at = None
             if not self.listening and not self.sessions:
                 return
             self.listening = False
@@ -2108,7 +2182,13 @@ class App:
             for stream, flag in self.sessions:
                 flag.set()
                 try:
-                    stream.stop()
+                    if self.kvm:
+                        stream.abort()
+                    else:
+                        stream.stop()
+                except Exception:
+                    pass
+                try:
                     stream.close()
                 except Exception:
                     pass
@@ -2175,13 +2255,15 @@ class App:
                     if stop_flag.is_set():
                         break          # switched off while the phrase was being cut: do not type it
                     st, stream = stream, None
-                    self.handle(utt, st)
+                    self.handle(utt, st, stop_flag)
             # "quiet" means nothing was understood: a fan, a television or a clatter must not keep it switched on
             if idle > 0 and not ep.in_speech and not self.busy and time.time() - self.last_active > idle and q.empty():
                 self.say("Switched off after %d seconds of quiet." % idle)
                 if not stop_flag.is_set():
                     self.stop("timed out")
-                return
+                break
+        if stream is not None:
+            stream.abort()
 
     def screenshot(self):
         """Spoken "screenshot": opens the Snipping Tool's capture overlay (the screen dims; drag to choose, or tap a mode).
@@ -2289,7 +2371,7 @@ class App:
         else:
             log("nothing to delete: Dictate has typed nothing since it started listening")
 
-    def handle(self, audio, stream=None):
+    def handle(self, audio, stream=None, stop_flag=None):
         t0 = time.monotonic()
         typing_seconds = 0.0
         self.set_state("working")
@@ -2306,6 +2388,8 @@ class App:
             wait = self.hold_until - time.time()
             if wait > 0:
                 time.sleep(wait)   # a polish is still pasting: do not type or delete on top of it
+            if self.kvm and stop_flag is not None and stop_flag.is_set():
+                return  # never deliver a late command into another session
             cmd = parse_command(text, self.out.cmd_phrases) if text else None
             if cmd:
                 self.last_active = time.time()
@@ -2540,6 +2624,8 @@ class App:
             self.say("Could not set the hotkey: %s" % e)
         threading.Thread(target=self.update_loop, daemon=True).start()
         threading.Thread(target=self.dictionary_loop, daemon=True).start()
+        if self.kvm:
+            threading.Thread(target=self.kvm_loop, daemon=True).start()
         if self.s.get("floating_button", "no") == "yes":
             self.button = FloatButton(self)
             threading.Thread(target=self.button_loop, daemon=True).start()
